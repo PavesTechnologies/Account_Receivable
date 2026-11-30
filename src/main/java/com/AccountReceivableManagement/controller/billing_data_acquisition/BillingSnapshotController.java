@@ -94,4 +94,20 @@ public class BillingSnapshotController {
                 return ResponseEntity.ok(billingSnapshotService.getByBillingConfiguration(billingConfigurationId));
         }
 
+        /**
+         * Cancels an un-invoiced Billing Snapshot and releases the source records it
+         * claimed, so a later snapshot - typically one under a replacement Billing
+         * Configuration - can acquire them again.
+         *
+         * <p>Cancellation is refused outright if an invoice was already generated from
+         * the snapshot, and is idempotent for one already cancelled.</p>
+         */
+        @ExecutiveOnly
+        @PatchMapping("/{billingSnapshotId}/cancel")
+        public ResponseEntity<ApiResponse<Void>> cancelBillingSnapshot(
+                        @PathVariable java.util.UUID billingSnapshotId) {
+
+                return ResponseEntity.ok(billingSnapshotService.cancelBillingSnapshot(billingSnapshotId));
+        }
+
 }

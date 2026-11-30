@@ -60,6 +60,7 @@ public class BillingSnapshotBuilder {
                     .approvalStatus(timesheet.getApprovalStatus())
                     .role(timesheet.getRole())
                     .resourceName(timesheet.getResourceName())
+                    .resourceId(timesheet.getResourceId())
                     .baseRate(timesheet.getBaseRate())
                     .rateCurrency(timesheet.getCurrencyCode())
                     .ratePeriod(timesheet.getRatePeriod())

@@ -123,16 +123,21 @@ public class BillingAcquisitionValidator {
 
         // Source-level idempotency: one TMS timesheet is billed by at most one
         // Billing Snapshot, whatever period, trigger or retry produced it.
-        // However, if the conflicting snapshot belongs to an INACTIVE billing configuration,
-        // allow re-billing (the previous configuration is no longer active).
-        List<String> alreadyBilledByActive = billingSnapshotItemRepository.findClaimedSourceReferenceIdsByActiveConfiguration(
+        //
+        // This check deliberately ignores the owning configuration's status. The
+        // database guard it mirrors (uk_billing_snapshot_item_billed_source) is keyed
+        // on (item_type, billed_source_reference_id) alone, so a claim survives its
+        // configuration being deactivated. Narrowing this to ACTIVE configurations
+        // only moves the rejection into that constraint, where it surfaces as a
+        // misleading "at the same time" concurrency message.
+        List<String> alreadyBilled = billingSnapshotItemRepository.findClaimedSourceReferenceIds(
                 BillingItemType.TIME_ENTRY,
                 seenSourceReferenceIds,
                 BillingSnapshotStatus.CANCELLED,
                 owningSnapshotId);
-        if (alreadyBilledByActive != null && !alreadyBilledByActive.isEmpty()) {
+        if (alreadyBilled != null && !alreadyBilled.isEmpty()) {
             return ValidationResultDto.failure(
-                    "Timesheet(s) " + alreadyBilledByActive + " are already included in another Billing Snapshot "
+                    "Timesheet(s) " + alreadyBilled + " are already included in another Billing Snapshot "
                             + "and cannot be billed again.");
         }
 
