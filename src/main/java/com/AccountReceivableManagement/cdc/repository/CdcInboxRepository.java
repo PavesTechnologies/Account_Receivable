@@ -27,9 +27,9 @@ public interface CdcInboxRepository extends JpaRepository<CdcInbox, UUID> {
      * @return 1 if this caller now owns the event, 0 if another instance already claimed it
      */
     @Modifying(flushAutomatically = true, clearAutomatically = true)
-    @Query("UPDATE CdcInbox c SET c.status = com.AccountReceivableManagement.cdc.entity.CdcInbox.ProcessingStatus.PROCESSING, "
+    @Query("UPDATE CdcInbox c SET c.status = com.AccountReceivableManagement.cdc.entity.CdcInbox$ProcessingStatus.PROCESSING, "
             + "c.updatedAt = :now "
-            + "WHERE c.id = :id AND c.status = com.AccountReceivableManagement.cdc.entity.CdcInbox.ProcessingStatus.PENDING")
+            + "WHERE c.id = :id AND c.status = com.AccountReceivableManagement.cdc.entity.CdcInbox$ProcessingStatus.PENDING")
     int claim(@Param("id") UUID id, @Param("now") LocalDateTime now);
 
     /**

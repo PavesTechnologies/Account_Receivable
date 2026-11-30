@@ -153,7 +153,7 @@ public class InboxEventProcessor {
     @Scheduled(fixedDelay = 30000, initialDelay = 30000)
     public void retryFailedEvents() {
         try {
-            List<CdcInbox> failedEvents = cdcInboxService.findFailedEventsForRetry(MAX_RETRIES);
+//            List<CdcInbox> failedEvents = cdcInboxService.findFailedEventsForRetry(MAX_RETRIES);
             List<CdcInbox> failedEvents = cdcInboxService.findFailedEventsForRetry(CdcInboxService.MAX_RETRIES);
 
             if (failedEvents.isEmpty()) {

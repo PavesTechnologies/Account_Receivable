@@ -252,6 +252,13 @@ public class BillingSnapshotResponseDto {
     public static class TimesheetLineItemDto {
         /** Shown as "Employee" column. */
         private String employee;
+        /**
+         * TMS resource id behind {@link #employee}. Carried because TMS resolves
+         * the display name through its own directory and sends the placeholder
+         * "Unknown Resource" when that lookup misses - the id identifies the
+         * person regardless. Null on lines acquired before it was stored.
+         */
+        private Long resourceId;
         /** Shown as "Work Date" column (ISO YYYY-MM-DD). */
         private LocalDate workDate;
         /** Shown as "Hours" column. */
