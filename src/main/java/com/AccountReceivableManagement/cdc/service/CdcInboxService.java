@@ -19,6 +19,13 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class CdcInboxService {
 
+    /**
+     * Once an event's retryCount reaches this, {@link #findFailedEventsForRetry} permanently
+     * excludes it - there is no further automatic attempt. Shared with InboxEventProcessor's
+     * retry query so the "still eligible" and "exhausted" checks never drift apart.
+     */
+    public static final int MAX_RETRIES = 3;
+
     private final CdcInboxRepository cdcInboxRepository;
     private final ObjectMapper objectMapper;
 
@@ -77,6 +84,17 @@ public class CdcInboxService {
     }
 
     /**
+     * Atomically claim a pending event before processing it, so two application instances
+     * (e.g. overlapping pods during a rolling deploy) never process the same event concurrently.
+     *
+     * @return true if this caller now owns the event, false if another instance already claimed it
+     */
+    @Transactional
+    public boolean tryClaim(UUID eventId) {
+        return cdcInboxRepository.claim(eventId, LocalDateTime.now()) == 1;
+    }
+
+    /**
      * Mark event as processed
      */
     @Transactional
@@ -103,6 +121,16 @@ public class CdcInboxService {
      * re-read). DEAD_LETTER names that state so it can be counted, reported and replayed.</p>
      */
     @Transactional
+    public void markAsFailed(UUID eventId, String errorMessage) {
+        markAsFailed(eventId, errorMessage, MAX_RETRIES);
+    }
+
+    /**
+     * As {@link #markAsFailed(UUID, String)}, with an explicit retry budget so a caller - a test
+     * exercising the ceiling, above all - can drive the dead-letter transition without depending on
+     * the value of {@link #MAX_RETRIES}. Production goes through the two-argument form.
+     */
+    @Transactional
     public void markAsFailed(UUID eventId, String errorMessage, int maxRetries) {
         CdcInbox inboxEvent = cdcInboxRepository.findById(eventId)
                 .orElseThrow(() -> new IllegalArgumentException("CDC Inbox event not found: " + eventId));
@@ -112,11 +140,14 @@ public class CdcInboxService {
         inboxEvent.setErrorMessage(errorMessage);
 
         if (attempts >= maxRetries) {
+            // The budget is gone: findFailedEventsForRetry will never select this row again, so this
+            // single line is the only signal the data loss ever produces. It carries both the alert
+            // wording and the identifying detail needed to replay the event by hand.
             inboxEvent.setStatus(CdcInbox.ProcessingStatus.DEAD_LETTER);
             cdcInboxRepository.save(inboxEvent);
-            log.error("[CDC-INBOX] DEAD LETTER after {} attempt(s) - ID={}, Connector={}, EntityType={}, EntityId={}, "
-                            + "Operation={}, Error={}. This event will NOT be retried; {} {} is now stale in AR until "
-                            + "it is replayed.",
+            log.error("[CDC-INBOX] DEAD LETTER - CDC event permanently failed after {} retries and will NOT be "
+                            + "retried again; requires manual intervention. ID={}, Connector={}, EntityType={}, "
+                            + "EntityId={}, Operation={}, Error={}. {} {} is now stale in AR until it is replayed.",
                     attempts, eventId, inboxEvent.getConnectorName(), inboxEvent.getEntityType(),
                     inboxEvent.getEntityId(), inboxEvent.getOperation(), errorMessage,
                     inboxEvent.getEntityType(), inboxEvent.getEntityId());

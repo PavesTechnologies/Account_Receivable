@@ -88,6 +88,18 @@ public class BillingSnapshotItem {
     @Column(name = "resource_name", length = 255)
     private String resourceName;
 
+    /**
+     * TMS resource identifier ({@code TimesheetDto.resourceId}) - the only
+     * stable key for the person who logged the time. Kept because
+     * {@link #resourceName} is a display string TMS resolves through its own
+     * directory, and substitutes with a placeholder ("Unknown Resource") when
+     * that lookup misses: the id still identifies the resource, and is the key
+     * any later re-resolution needs. {@code null} for line types with no
+     * resource concept, and on lines acquired before this column existed.
+     */
+    @Column(name = "resource_id")
+    private Long resourceId;
+
     @Column(name = "quantity", precision = 19, scale = 2)
     private BigDecimal quantity;
 

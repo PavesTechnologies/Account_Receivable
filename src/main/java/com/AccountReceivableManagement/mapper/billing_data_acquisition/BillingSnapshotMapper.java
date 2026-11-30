@@ -147,6 +147,7 @@ public class BillingSnapshotMapper {
     private TimesheetLineItemDto toTimesheetLineItemDto(BillingSnapshotItem item) {
         return TimesheetLineItemDto.builder()
                 .employee(item.getItemName())               // itemName = resourceName
+                .resourceId(item.getResourceId())
                 .sourceReferenceId(item.getSourceReferenceId())
                 .workDate(item.getWorkDate())
                 .hours(item.getQuantity())                  // quantity = hours
