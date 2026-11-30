@@ -11,6 +11,12 @@ import java.util.UUID;
 @Repository
 public interface InvoiceDeliveryRepository extends JpaRepository<InvoiceDelivery, UUID> {
 
+    /** Deliveries whose sent Message-ID is one of {@code messageIds} (reply matching for incoming email). */
+    List<InvoiceDelivery> findByProviderMessageIdIn(java.util.Collection<String> messageIds);
+
+    /** Whether any invoice email was ever addressed to this recipient (known-client check for incoming email). */
+    boolean existsByRecipientEmailIgnoreCase(String recipientEmail);
+
     /**
      * Every delivery attempt for one invoice, newest first - backs
      * {@code GET /api/v1/invoices/{invoiceId}/deliveries}. The first entry

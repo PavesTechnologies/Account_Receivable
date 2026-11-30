@@ -232,14 +232,16 @@ public class BillingOccurrenceServiceImpl {
 
         Map<UUID, String> occurrencesBefore = occurrenceStates(configuration);
 
-        String billingTypeName = billingType.getBillingTypeName().trim();
+        // Same billing-type resolution as requireOccurrenceBillable and acquisition, so a renamed billing type
+        // (e.g. "Fixed-Price") cannot silently skip reconciliation.
+        BillingType resolvedType = BillingConfigurationIntegrationImpl.toBillingTypeEnum(
+                billingType.getBillingTypeName());
 
-        if (billingTypeName.equalsIgnoreCase("Fixed Price")) {
+        if (resolvedType == BillingType.FIXED_PRICE) {
             reconcileFixedPriceOccurrences(configuration);
-        } else if (billingTypeName.equalsIgnoreCase("Recurring") ||
-                billingTypeName.equalsIgnoreCase("Subscription")) {
+        } else if (resolvedType == BillingType.RETAINER) {
             reconcileRecurringOccurrences(configuration);
-        } else if (billingTypeName.equalsIgnoreCase("Milestone Plan")) {
+        } else if (resolvedType == BillingType.MILESTONE) {
             reconcileMilestonePlanOccurrences(configuration);
         }
 

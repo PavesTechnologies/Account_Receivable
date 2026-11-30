@@ -88,6 +88,59 @@ public class EmailServiceImpl implements EmailService {
         }
     }
 
+    @Override
+    public String sendReply(
+            String to,
+            String subject,
+            String body,
+            String inReplyTo,
+            String references,
+            java.util.List<EmailAttachment> attachments
+    ) {
+
+        try {
+            MimeMessage mimeMessage = mailSender.createMimeMessage();
+            boolean multipart = attachments != null && !attachments.isEmpty();
+            MimeMessageHelper helper = new MimeMessageHelper(mimeMessage, multipart);
+
+            helper.setFrom(fromAddress);
+            helper.setTo(to);
+            helper.setSubject(subject);
+            helper.setText(body, false);
+
+            if (multipart) {
+                for (EmailAttachment attachment : attachments) {
+                    helper.addAttachment(attachment.fileName(),
+                            new ByteArrayResource(attachment.content()), attachment.contentType());
+                }
+            }
+
+            // Thread headers so the client's mail program shows the response in the same conversation.
+            if (inReplyTo != null && !inReplyTo.isBlank()) {
+                mimeMessage.setHeader("In-Reply-To", inReplyTo);
+            }
+            if (references != null && !references.isBlank()) {
+                mimeMessage.setHeader("References", references);
+            }
+
+            mimeMessage.saveChanges();
+
+            mailSender.send(mimeMessage);
+
+            return mimeMessage.getMessageID();
+
+        } catch (MessagingException | MailException ex) {
+
+            log.error("Reply email delivery failed for recipient domain [{}]: {}",
+                    maskRecipient(to), ex.getClass().getSimpleName());
+
+            throw new EmailDeliveryException(
+                    "Failed to send the email through the configured mail provider.",
+                    ex
+            );
+        }
+    }
+
     /**
      * Logs only the recipient's domain, never the full address, so
      * application logs never accumulate a plaintext record of client email

@@ -1227,7 +1227,7 @@ public class InvoiceServiceImpl implements InvoiceService {
         }
 
         long readyCount = rows.size();
-        long generated = 0, pending = 0, approved = 0, rejected = 0, readyToSend = 0;
+        long generated = 0, pending = 0, approved = 0, rejected = 0, readyToSend = 0, sent = 0;
         BigDecimal invoicedAmount = BigDecimal.ZERO;
 
         for (Invoice invoice : invoices) {
@@ -1242,6 +1242,7 @@ public class InvoiceServiceImpl implements InvoiceService {
                 case APPROVED -> approved++;
                 case REJECTED -> rejected++;
                 case READY_TO_SEND -> readyToSend++;
+                case SENT -> sent++;
             }
 
             if (invoice.getStatus() != InvoiceStatus.REJECTED
@@ -1260,6 +1261,7 @@ public class InvoiceServiceImpl implements InvoiceService {
                                 .approvedCount(approved)
                                 .rejectedCount(rejected)
                                 .readyToSendCount(readyToSend)
+                                .sentCount(sent)
                                 .invoicedCount(invoices.size())
                                 .totalInvoicedAmount(invoicedAmount)
                                 .build())
@@ -1530,6 +1532,17 @@ public class InvoiceServiceImpl implements InvoiceService {
             );
         }
 
+        // Fixed Price, Milestone Plan and Recurring invoices are built from a billing occurrence, not from a
+        // Time & Material billing snapshot - their billingSnapshotId is null.
+        if (invoice.getBillingSnapshotId() == null) {
+            if (invoice.getBillingScheduleId() == null) {
+                throw new GlobalExceptionHandler.ValidationException(
+                        "Invoice cannot be refreshed because it is linked to neither a billing snapshot nor a "
+                                + "billing occurrence.");
+            }
+            return refreshScheduleInvoiceAfterCorrection(invoice, repricingSummary);
+        }
+
         BillingSnapshot snapshot =
                 billingSnapshotRepository
                         .findById(invoice.getBillingSnapshotId())
@@ -1585,6 +1598,119 @@ public class InvoiceServiceImpl implements InvoiceService {
         snapshot.setStatus(BillingSnapshotStatus.INVOICED);
 
         billingSnapshotRepository.save(snapshot);
+
+        Invoice saved = invoiceRepository.save(invoice);
+
+        recordHistory(
+                saved.getInvoiceId(),
+                InvoiceStatus.REJECTED,
+                InvoiceStatus.REJECTED,
+                InvoiceApprovalAction.CORRECTED,
+                refreshComment(repricingSummary)
+        );
+
+        return mapToResponse(saved);
+    }
+
+    /**
+     * Refresh of a rejected occurrence-based (Fixed Price / Milestone Plan / Recurring) invoice: re-reads its
+     * billing occurrence, the occurrence's tax calculation and the billing configuration, with the same financial
+     * checks {@link #generateInvoiceForSchedule(UUID)} applies, and re-copies amounts, the occurrence line, tax
+     * components, payment term and due date onto the existing invoice. Invoice id, number, date and status are
+     * kept; the occurrence stays invoiced (to this invoice). Records the CORRECTED history entry that allows
+     * resubmission.
+     */
+    private InvoiceResponseDto refreshScheduleInvoiceAfterCorrection(Invoice invoice, String repricingSummary) {
+
+        BillingSchedule schedule =
+                billingScheduleRepository.findByIdForUpdate(invoice.getBillingScheduleId())
+                        .orElseThrow(() ->
+                                new GlobalExceptionHandler.ResourceNotFoundException(
+                                        "Billing occurrence of this invoice could not be found."
+                                ));
+
+        if (!Boolean.TRUE.equals(schedule.getIsActive())) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "Invoice cannot be refreshed because its billing occurrence is inactive."
+            );
+        }
+
+        TaxCalculation taxCalculation =
+                taxCalculationRepository.findByBillingScheduleId(schedule.getBillingScheduleId())
+                        .orElseThrow(() ->
+                                new GlobalExceptionHandler.ResourceNotFoundException(
+                                        "No tax calculation exists for this billing occurrence. Invoice cannot be refreshed."
+                                ));
+
+        if (taxCalculation.getStatus() != TaxCalculationStatus.CALCULATED) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "Invoice cannot be refreshed because the tax calculation has not completed successfully."
+            );
+        }
+
+        validateTaxCalculationConsistency(
+                taxCalculation,
+                "Tax calculation totals are inconsistent for this billing occurrence. Invoice cannot be refreshed."
+        );
+
+        if (schedule.getBillingAmount() == null || taxCalculation.getTaxableAmount() == null
+                || schedule.getBillingAmount().compareTo(taxCalculation.getTaxableAmount()) != 0) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "Invoice cannot be refreshed because the billing occurrence amount "
+                            + schedule.getBillingAmount() + " no longer equals the taxable amount "
+                            + taxCalculation.getTaxableAmount() + " of its tax calculation. Recalculate tax first."
+            );
+        }
+
+        BillingConfigurationResponseDto configuration =
+                billingConfigurationService.getBillingConfiguration(
+                        schedule.getBillingConfiguration().getBillingConfigurationId()
+                );
+        requireTaxContextUnchanged(taxCalculation, configuration);
+
+        invoice.setTaxCalculationId(taxCalculation.getTaxCalculationId());
+        invoice.setProjectStartDate(configuration.getProjectStartDate());
+        invoice.setProjectEndDate(configuration.getProjectEndDate());
+        invoice.setBillingPeriodStart(schedule.getPeriodStartDate());
+        invoice.setBillingPeriodEnd(schedule.getPeriodEndDate());
+        invoice.setCurrencyCode(taxCalculation.getCurrencyCode() != null
+                ? taxCalculation.getCurrencyCode() : configuration.getCurrencyCode());
+        invoice.setTaxRegionCode(configuration.getTaxRegionCode());
+        invoice.setPaymentTermCode(configuration.getPaymentTermCode());
+        invoice.setPaymentTermName(configuration.getPaymentTermName());
+        invoice.setSubtotal(taxCalculation.getTaxableAmount());
+        invoice.setTotalTaxAmount(taxCalculation.getTotalTaxAmount());
+        invoice.setGrandTotal(taxCalculation.getGrandTotal());
+        invoice.setDueDate(resolveDueDate(configuration.getPaymentTermId(), invoice.getInvoiceDate()));
+
+        ScheduleInvoiceLine line = describeScheduleInvoiceLine(schedule, configuration);
+        invoice.getItems().clear();
+        invoice.getItems().add(
+                InvoiceItem.builder()
+                        .invoice(invoice)
+                        .itemType(line.itemType())
+                        .itemName(line.itemName())
+                        .sourceReferenceId(schedule.getBillingScheduleId().toString())
+                        .quantity(BigDecimal.ONE)
+                        .rate(schedule.getBillingAmount())
+                        .amount(schedule.getBillingAmount())
+                        .build()
+        );
+
+        invoice.getTaxComponents().clear();
+        for (TaxCalculationComponent taxComponent : taxCalculation.getComponents()) {
+            invoice.getTaxComponents().add(
+                    InvoiceTaxComponent.builder()
+                            .invoice(invoice)
+                            .taxTypeId(taxComponent.getTaxTypeId())
+                            .taxTypeCode(taxComponent.getTaxTypeCode())
+                            .taxTypeName(taxComponent.getTaxTypeName())
+                            .appliedRate(taxComponent.getAppliedRate())
+                            .taxAmount(taxComponent.getTaxAmount())
+                            .applicabilityType(taxComponent.getApplicabilityType())
+                            .build()
+            );
+        }
 
         Invoice saved = invoiceRepository.save(invoice);
 
@@ -1865,6 +1991,20 @@ public class InvoiceServiceImpl implements InvoiceService {
     public InvoiceResponseDto approveInvoice(
             UUID invoiceId
     ) {
+        return approveInvoice(invoiceId, null);
+    }
+
+    @Override
+    public InvoiceResponseDto approveInvoice(
+            UUID invoiceId,
+            String comment
+    ) {
+
+        String approvalComment = comment == null || comment.isBlank() ? null : comment.trim();
+        if (approvalComment != null && approvalComment.length() > HISTORY_COMMENT_MAX_LENGTH) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "Approval comment must not exceed " + HISTORY_COMMENT_MAX_LENGTH + " characters.");
+        }
 
         com.AccountReceivableManagement.security.Actor approver = financialActionAuthorizer.requirePermission(
                 com.AccountReceivableManagement.security.FinancialAction.INVOICE_APPROVAL);
@@ -1914,7 +2054,7 @@ public class InvoiceServiceImpl implements InvoiceService {
                 previousStatus,
                 InvoiceStatus.APPROVED,
                 InvoiceApprovalAction.APPROVED,
-                null
+                approvalComment
         );
 
         completeAutomaticBillingRunsAfterCommit(saved.getInvoiceId());
@@ -1969,7 +2109,8 @@ public class InvoiceServiceImpl implements InvoiceService {
                                         "Invoice could not be found."
                                 ));
 
-        if (invoice.getStatus() == InvoiceStatus.READY_TO_SEND
+        // Already finalized (and possibly already sent): never regenerate the official document.
+        if ((invoice.getStatus() == InvoiceStatus.READY_TO_SEND || invoice.getStatus() == InvoiceStatus.SENT)
                 && invoiceDocumentRepository.existsByInvoiceId(invoiceId)) {
             return mapToResponse(invoice);
         }
@@ -2030,7 +2171,7 @@ public class InvoiceServiceImpl implements InvoiceService {
                                         "Invoice could not be found."
                                 ));
 
-        if (invoice.getStatus() != InvoiceStatus.READY_TO_SEND) {
+        if (invoice.getStatus() != InvoiceStatus.READY_TO_SEND && invoice.getStatus() != InvoiceStatus.SENT) {
             throw new GlobalExceptionHandler.ResourceNotFoundException(
                     "The invoice document has not been generated yet."
             );
@@ -2363,7 +2504,8 @@ public class InvoiceServiceImpl implements InvoiceService {
         // A document is available when its finalized PDF is actually stored,
         // not merely because the status says so (READY_TO_SEND_WITHOUT_DOCUMENT
         // is a reconciliation finding precisely because the two can diverge).
-        boolean documentAvailable = invoice.getStatus() == InvoiceStatus.READY_TO_SEND
+        boolean documentAvailable = (invoice.getStatus() == InvoiceStatus.READY_TO_SEND
+                || invoice.getStatus() == InvoiceStatus.SENT)
                 && invoice.getInvoiceId() != null
                 && invoiceDocumentRepository.existsByInvoiceId(invoice.getInvoiceId());
 

@@ -19,6 +19,19 @@ public interface EmailService {
     );
 
     /**
+     * Sends a plain-text reply in an existing email thread (customer issue resolutions) through the same SMTP
+     * provider: {@code In-Reply-To}/{@code References} keep it in the client's thread, and any number of attachments
+     * may be included. Returns the sent message's {@code Message-ID}; throws {@link EmailDeliveryException} on any
+     * failure.
+     */
+    String sendReply(String to, String subject, String body, String inReplyTo, String references,
+                     java.util.List<EmailAttachment> attachments);
+
+    /** One attachment of {@link #sendReply}. */
+    record EmailAttachment(String fileName, byte[] content, String contentType) {
+    }
+
+    /**
      * {@code true} only for an implementation that never delivers anything (the {@code local-demo} profile). The
      * delivery workflow then records SIMULATED instead of SENT. Real implementations keep this default.
      */

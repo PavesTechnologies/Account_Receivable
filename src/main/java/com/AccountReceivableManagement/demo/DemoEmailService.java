@@ -30,6 +30,13 @@ public class DemoEmailService implements EmailService {
     }
 
     @Override
+    public String sendReply(String to, String subject, String body, String inReplyTo, String references,
+                            java.util.List<EmailAttachment> attachments) {
+        log.warn("[local-demo] Email NOT sent: delivery simulated, no SMTP connection is made (1 message suppressed).");
+        return MESSAGE_ID_PREFIX + UUID.randomUUID();
+    }
+
+    @Override
     public boolean isSimulated() {
         return true;
     }

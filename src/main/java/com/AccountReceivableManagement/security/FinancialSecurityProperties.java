@@ -56,6 +56,26 @@ public class FinancialSecurityProperties {
         @NotNull
         private List<String> operationsRecoveryAuthorities = new ArrayList<>();
 
+        /** May approve customer issue resolutions before they are sent. Empty = the default (Finance Manager). */
+        @NotNull
+        private List<String> customerIssueResolutionApprovalAuthorities = new ArrayList<>();
+
+        /** May send approved resolution responses to clients. Empty = the default (either finance role). */
+        @NotNull
+        private List<String> customerCommunicationAuthorities = new ArrayList<>();
+
+        /** May verify, record, post and allocate payments. Empty = the default (either finance role). */
+        @NotNull
+        private List<String> paymentRecordingAuthorities = new ArrayList<>();
+
+        /** May approve payments and payment reversals where approval is configured. Empty = Finance Manager. */
+        @NotNull
+        private List<String> paymentApprovalAuthorities = new ArrayList<>();
+
+        /** May reverse posted payments. Empty = the default (either finance role). */
+        @NotNull
+        private List<String> paymentReversalAuthorities = new ArrayList<>();
+
         /**
          * Maker-checker: the user who submitted a billing configuration or an
          * invoice for approval cannot approve it. Records submitted by the

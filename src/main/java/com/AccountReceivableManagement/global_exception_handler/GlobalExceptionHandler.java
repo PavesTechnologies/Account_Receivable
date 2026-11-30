@@ -197,6 +197,32 @@ public class GlobalExceptionHandler {
                         .build());
     }
 
+    /**
+     * A source system (TMS, PMS, XMS, UMS ...) that could not be reached or did not answer in time. Answered as
+     * 503 with a business message naming the system - not the generic 500 - and without the internal URL, which
+     * the exception message carries and is only logged.
+     */
+    @ExceptionHandler(org.springframework.web.client.ResourceAccessException.class)
+    public ResponseEntity<ApiResponse<Object>> handleSourceSystemUnreachable(
+            org.springframework.web.client.ResourceAccessException ex, HttpServletRequest request) {
+        logFailure(HttpStatus.SERVICE_UNAVAILABLE, ex, request);
+
+        String message = ex.getMessage() != null ? ex.getMessage() : "";
+        String system = message.contains("/timesheets") ? "The Timesheet system (TMS)"
+                : message.contains("/xms") ? "The Expense Management system (XMS)"
+                : message.contains("/pms") ? "The Project Management system (PMS)"
+                : message.contains("/ums") ? "The User Management system (UMS)"
+                : "A required source system";
+
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body(ApiResponse.builder()
+                        .success(false)
+                        .message(system + " could not be reached or did not respond in time, so the request "
+                                + "could not be completed. Please try again later.")
+                        .data(null)
+                        .build());
+    }
+
     @ExceptionHandler(IllegalStateException.class)
     public ResponseEntity<ApiResponse<Object>> handleIllegalState(
             IllegalStateException ex, HttpServletRequest request) {

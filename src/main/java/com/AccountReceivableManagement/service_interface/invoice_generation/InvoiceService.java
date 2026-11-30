@@ -106,6 +106,14 @@ public interface InvoiceService {
     InvoiceResponseDto approveInvoice(UUID invoiceId);
 
     /**
+     * {@link #approveInvoice(UUID)} with the Finance Manager's optional approval comment, recorded on the
+     * APPROVED history entry (at most 500 characters).
+     */
+    default InvoiceResponseDto approveInvoice(UUID invoiceId, String comment) {
+        return approveInvoice(invoiceId);
+    }
+
+    /**
      * {@code PENDING_APPROVAL -> REJECTED}. The rejection reason is
      * mandatory and is stored verbatim as the {@code comment} of the
      * recorded {@code REJECTED} approval-history entry; every financial

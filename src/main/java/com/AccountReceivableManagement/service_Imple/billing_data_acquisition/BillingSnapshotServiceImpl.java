@@ -176,13 +176,15 @@ public class BillingSnapshotServiceImpl implements BillingSnapshotService {
                 || configuration.getBillingConfigurationId() == null) {
             return null; // acquireAndPersist reports a missing/unapproved configuration itself
         }
-        boolean configuredPeriod = billingOccurrenceService
-                .resolveTimeAndMaterialBillingPeriods(configuration.getBillingConfigurationId(),
-                        request.getBillingPeriodEnd())
+        // In a transaction of its own: the resolver reads the configuration's lazy associations, and automatic
+        // billing calls this from a scheduler thread that has no open session (unlike an HTTP request).
+        UUID configurationId = configuration.getBillingConfigurationId();
+        Boolean configuredPeriod = transactionTemplate.execute(status -> billingOccurrenceService
+                .resolveTimeAndMaterialBillingPeriods(configurationId, request.getBillingPeriodEnd())
                 .stream()
                 .anyMatch(period -> period.getPeriodStartDate().equals(request.getBillingPeriodStart())
-                        && period.getPeriodEndDate().equals(request.getBillingPeriodEnd()));
-        return configuredPeriod ? null
+                        && period.getPeriodEndDate().equals(request.getBillingPeriodEnd())));
+        return Boolean.TRUE.equals(configuredPeriod) ? null
                 : "Billing period " + request.getBillingPeriodStart() + " to " + request.getBillingPeriodEnd()
                         + " is not one of this Time & Material configuration's billing periods ("
                         + configuration.getBillingFrequencyName() + "). Use a period returned by period discovery.";
