@@ -44,6 +44,15 @@ import java.util.UUID;
                 @Index(
                         name = "idx_receivable_status",
                         columnList = "status"
+                ),
+                // Receivables aging / customer ledger (V22): as-of eligibility and due-date filters.
+                @Index(
+                        name = "idx_receivable_created_at",
+                        columnList = "created_at"
+                ),
+                @Index(
+                        name = "idx_receivable_client_due",
+                        columnList = "client_id, due_date"
                 )
         }
 )

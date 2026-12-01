@@ -19,7 +19,10 @@ import java.util.UUID;
         indexes = {
                 @Index(name = "idx_payment_allocation_payment", columnList = "payment_id"),
                 @Index(name = "idx_payment_allocation_receivable", columnList = "receivable_id"),
-                @Index(name = "idx_payment_allocation_invoice", columnList = "invoice_id")
+                @Index(name = "idx_payment_allocation_invoice", columnList = "invoice_id"),
+                // As-of reconstruction (V22): allocations in effect at a reporting date.
+                @Index(name = "idx_payment_allocation_effective",
+                        columnList = "receivable_id, allocated_at, unallocated_at")
         },
         uniqueConstraints = @UniqueConstraint(name = "uk_payment_allocation_request",
                 columnNames = {"payment_id", "invoice_id", "idempotency_key"})

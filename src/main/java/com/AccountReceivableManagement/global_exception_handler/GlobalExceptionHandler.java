@@ -223,6 +223,24 @@ public class GlobalExceptionHandler {
                         .build());
     }
 
+    /**
+     * A path or query parameter of the wrong type (malformed date, UUID, number): a client error (400) naming the
+     * parameter, instead of the generic 500.
+     */
+    @ExceptionHandler(org.springframework.web.method.annotation.MethodArgumentTypeMismatchException.class)
+    public ResponseEntity<ApiResponse<Object>> handleArgumentTypeMismatch(
+            org.springframework.web.method.annotation.MethodArgumentTypeMismatchException ex, HttpServletRequest request) {
+        logFailure(HttpStatus.BAD_REQUEST, ex, request);
+        String expected = ex.getRequiredType() != null ? ex.getRequiredType().getSimpleName() : "value";
+        String hint = java.time.LocalDate.class.equals(ex.getRequiredType()) ? " (expected yyyy-MM-dd)" : "";
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(ApiResponse.builder()
+                        .success(false)
+                        .message("Invalid " + ex.getName() + ": expected a " + expected + hint + ".")
+                        .data(null)
+                        .build());
+    }
+
     @ExceptionHandler(IllegalStateException.class)
     public ResponseEntity<ApiResponse<Object>> handleIllegalState(
             IllegalStateException ex, HttpServletRequest request) {
