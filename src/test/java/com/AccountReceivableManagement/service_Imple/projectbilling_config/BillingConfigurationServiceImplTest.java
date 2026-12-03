@@ -158,6 +158,31 @@ class BillingConfigurationServiceImplTest {
         verify(billingConfigurationRepository, times(1)).delete(draftConfiguration);
     }
 
+    // A plan is deleted by deactivating it, so a configuration can still hold deactivated plans. They keep a non-null
+    // foreign key to the configuration, so deleting the configuration has to clear them too - otherwise the delete
+    // below fails on that foreign key.
+    @Test
+    void deleteBillingConfiguration_deactivatedMilestonePlans_areDeletedWithTheirEntries() {
+        com.AccountReceivableManagement.entity.projectbilling_config.BillingMilestonePlan deactivated =
+                com.AccountReceivableManagement.entity.projectbilling_config.BillingMilestonePlan.builder()
+                        .milestonePlanId(UUID.randomUUID())
+                        .billingConfiguration(draftConfiguration)
+                        .isActive(false)
+                        .build();
+        when(billingConfigurationRepository.findById(configurationId))
+                .thenReturn(Optional.of(draftConfiguration));
+        when(billingSnapshotRepository.existsByBillingConfigurationId(configurationId))
+                .thenReturn(false);
+        when(billingMilestonePlanRepository.findByBillingConfiguration(draftConfiguration))
+                .thenReturn(List.of(deactivated));
+
+        service.deleteBillingConfiguration(configurationId);
+
+        verify(billingPaymentEntryRepository, times(1)).deleteByMilestonePlan(deactivated);
+        verify(billingMilestonePlanRepository, times(1)).delete(deactivated);
+        verify(billingConfigurationRepository, times(1)).delete(draftConfiguration);
+    }
+
     @Test
     void deleteBillingConfiguration_notDraft_rejectsRegardlessOfSnapshotReference() {
         BillingConfiguration approvedConfiguration = BillingConfiguration.builder()
