@@ -21,7 +21,7 @@ milestone entries on the same billing date.
 
 | State (`MilestoneBillingState`) | Records | Milestone can be |
 |---|---|---|
-| `AVAILABLE` | no active entry in an active plan | selected, if billable + `READY_FOR_BILLING` |
+| `AVAILABLE` | no active entry in an active plan | selected, if billable in PMS (readiness is **not** required - see rule 1) |
 | `RESERVED` | active entry; no occurrence yet, or `SCHEDULED` | kept or removed by editing the plan (occurrences are deleted and regenerated on every re-approval) |
 | `IN_BILLING` | occurrence `TAX_PENDING` / `TAX_CALCULATED` | **frozen**: not changeable, not removable |
 | `INVOICED` | occurrence `INVOICED` or `is_invoiced = true` | **billed for good** |
@@ -31,10 +31,24 @@ Derived on read (`GET /api/projects/{pmsProjectId}/milestones` now returns `bill
 
 ## Rules enforced on the server
 
-1. **Eligibility of a newly selected milestone:** not deleted in PMS, `billable = true`, `billingReadiness = READY_FOR_BILLING`,
-   same project. `executionStatus` is **not** checked: AR has no documented meaning for any of its values (only `COMPLETED` appears,
-   in demo data) and PMS folds completion into `billingReadiness`. A not-yet-ready milestone is simply not selectable; it
-   becomes selectable when PMS marks it ready, with no new plan.
+1. **Eligibility of a newly selected milestone:** not deleted in PMS, `billable = true`, same project. `executionStatus` is
+   **not** checked: AR has no documented meaning for any of its values (only `COMPLETED` appears, in demo data) and PMS folds
+   completion into `billingReadiness`.
+
+   `billingReadiness = READY_FOR_BILLING` is **not** required of every selected milestone (changed; it was). Readiness is a
+   per-milestone, billing-time gate, not a gate on planning: a `NOT_READY` milestone can be put into the plan now, and the
+   occurrence generated for it is held at `SCHEDULED` until PMS marks that milestone ready and completed (rule 7 / the Phase
+   4A.1 gate below), then progresses by itself. This lets an executive lay out the whole contract up front instead of editing
+   and re-approving the plan once per milestone - which matters because each such edit sends the configuration back to
+   `PENDING_APPROVAL` + `INACTIVE` and pauses everything not yet frozen.
+
+   What is still enforced: `billable = false` **or** `billingReadiness = NOT_BILLABLE` is refused outright. PMS states
+   "never billable" through either of them and the two can disagree, so the stricter wins; `NOT_BILLABLE` is a verdict, not
+   a stage, and never becomes `READY_FOR_BILLING` by waiting (only `NOT_READY`, or a missing value, mean "not yet"). Also,
+   and the plan as a whole must contain **at least one** milestone that can start billing - one that is `READY_FOR_BILLING`,
+   or one already frozen. A plan made entirely of not-yet-ready milestones is refused: approving it would start nothing and
+   is indistinguishable from a mistake. The rule lives in `BillingMilestonePlanServiceImpl`: `notBillableReason` (selection),
+   `ineligibilityReason` (billing time), `requireAtLeastOneReadyMilestone` (the plan-level rule).
 2. **Partial allocation:** each entry is 0 < % <= 100 with at most 2 decimals; the percentages of the plan total at most 100
    (no longer exactly 100). A percentage is a share of the plan's `totalContractValue`, the same convention as the other
    structures. Amount = `total * % / 100`, HALF_EVEN, 2 decimals; every amount must be > 0. The last entry no longer absorbs
@@ -48,8 +62,10 @@ Derived on read (`GET /api/projects/{pmsProjectId}/milestones` now returns `bill
    The milestone rows are locked `FOR UPDATE` (ascending id) before these checks, so concurrent saves are serialised.
 5. **Delete:** a plan with any frozen entry cannot be deleted (it would release milestones already being billed).
 6. **PMS changes after reservation:** frozen entries are unaffected (what has been billed no longer depends on PMS). For
-   entries still `RESERVED`, submission and approval of the configuration re-check eligibility; a milestone PMS has since deleted
-   or taken out of `READY_FOR_BILLING` blocks submit/approve until it is removed from the plan or PMS makes it ready again.
+   entries still `RESERVED`, submission and approval of the configuration re-check eligibility by the same selection rule as
+   rule 1: a milestone PMS has since deleted or made `billable = false` blocks submit/approve until it is removed from the
+   plan. A milestone merely taken out of `READY_FOR_BILLING` does **not** block it (changed) - that entry just waits at
+   `SCHEDULED`. Submit/approve is blocked only if this leaves the plan with no ready and no frozen milestone at all.
 
 ## Business decisions still needed
 
