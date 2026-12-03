@@ -24,6 +24,12 @@ public interface IncomingEmailRepository extends JpaRepository<IncomingEmail, UU
     boolean existsEarlierCopy(@Param("mailbox") String mailbox, @Param("messageId") String messageId,
                               @Param("id") UUID id, @Param("createdAt") LocalDateTime createdAt);
 
+    /** Incoming emails of a thread already linked to a follow-up email (thread correlation for follow-up replies). */
+    List<IncomingEmail> findByMessageIdInAndRelatedFollowUpCommunicationIdIsNotNull(Collection<String> messageIds);
+
+    /** Customer replies linked to these follow-up emails, oldest first. */
+    List<IncomingEmail> findByRelatedFollowUpCommunicationIdInOrderByReceivedAtAsc(Collection<UUID> communicationIds);
+
     /** Incoming emails of a thread already matched to an invoice (thread correlation). */
     List<IncomingEmail> findByMessageIdInAndMatchedInvoiceIdIsNotNull(Collection<String> messageIds);
 

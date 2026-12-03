@@ -54,11 +54,23 @@ public final class IncomingEmailDtos {
                              boolean accepted, String rejectionReason, boolean inline) {
     }
 
+    /**
+     * The customer follow-up email this incoming email replies to (null when it is not such a reply). Set only when the
+     * email's In-Reply-To/References name exactly one follow-up email and the sender is registered for that customer;
+     * it never changes the classification or bypasses manual review. {@code conversationId} = the Message-ID of the
+     * follow-up email that started the thread ({@code matchedOutgoingMessageId}).
+     */
+    public record FollowUpReply(UUID communicationId, String matchedOutgoingMessageId, String conversationId,
+                                UUID relatedFollowUpId, UUID relatedCustomerId, String relatedCustomerName,
+                                UUID relatedInvoiceId, String relatedInvoiceNumber, UUID relatedPaymentPromiseId,
+                                String outgoingSubject, LocalDateTime outgoingSentAt) {
+    }
+
     public record IncomingEmailSummary(UUID incomingEmailId, String fromAddress, String fromName, String subject,
                                        LocalDateTime receivedAt, IncomingEmailStatus processingStatus,
                                        EmailClassification classification, EmailMatchOutcome matchOutcome,
                                        UUID matchedInvoiceId, String matchedInvoiceNumber,
-                                       int acceptedAttachmentCount) {
+                                       int acceptedAttachmentCount, FollowUpReply followUp) {
     }
 
     public record IncomingEmailDetail(UUID incomingEmailId, String fromAddress, String fromName,
@@ -69,7 +81,7 @@ public final class IncomingEmailDtos {
                                       EmailClassification classification, String classificationReason,
                                       String classifiedBy, Integer processingAttempts, String processingError,
                                       LocalDateTime processedAt, InvoiceRef invoice, List<Attachment> attachments,
-                                      UUID paymentConfirmationId, UUID customerIssueId) {
+                                      UUID paymentConfirmationId, UUID customerIssueId, FollowUpReply followUp) {
     }
 
     /**

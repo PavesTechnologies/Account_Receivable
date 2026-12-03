@@ -25,7 +25,8 @@ import java.util.UUID;
         indexes = {
                 @Index(name = "idx_incoming_email_message_id", columnList = "message_id"),
                 @Index(name = "idx_incoming_email_status", columnList = "processing_status"),
-                @Index(name = "idx_incoming_email_invoice", columnList = "matched_invoice_id")
+                @Index(name = "idx_incoming_email_invoice", columnList = "matched_invoice_id"),
+                @Index(name = "idx_incoming_email_follow_up_comm", columnList = "related_follow_up_communication_id")
         }
 )
 @Getter
@@ -101,6 +102,14 @@ public class IncomingEmail {
 
     @Column(name = "matched_client_id")
     private UUID matchedClientId;
+
+    /**
+     * The customer follow-up email this message replies to ({@code customer_follow_up_communication}), set only when
+     * its {@code In-Reply-To}/{@code References} name exactly one such email and the sender is a registered address
+     * of that customer. A relationship only: classification and manual review are unchanged.
+     */
+    @Column(name = "related_follow_up_communication_id")
+    private UUID relatedFollowUpCommunicationId;
 
     @Enumerated(EnumType.STRING)
     @Column(name = "match_outcome", length = 30, columnDefinition = "VARCHAR(30)")

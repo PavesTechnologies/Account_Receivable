@@ -121,7 +121,7 @@ public class IncomingEmailService {
                 e.getIgnoreReason(), e.getMatchOutcome(), e.getMatchDetail(), e.getClassification(),
                 e.getClassificationReason(), e.getClassifiedBy(), e.getProcessingAttempts(), e.getProcessingError(),
                 e.getProcessedAt(), views.invoiceRef(e.getMatchedInvoiceId()), views.attachments(id, false),
-                confirmationId, issueId);
+                confirmationId, issueId, views.followUpReply(e));
     }
 
     /** Authenticated download of an accepted attachment; every download is recorded. */

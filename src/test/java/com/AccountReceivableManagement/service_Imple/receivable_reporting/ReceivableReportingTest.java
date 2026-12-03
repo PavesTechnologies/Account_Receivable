@@ -289,7 +289,8 @@ class ReceivableReportingTest {
         Receivable b = invoice(CUSTOMER, "L-2", "1200.00", "INR", TODAY.plusDays(10), LocalDateTime.of(2026, 12, 2, 9, 0));
         Payment split = posted(CUSTOMER, "3000.00", "INR", "UTR-SPLIT");
         allocation(split, a, "1800.00", LocalDateTime.of(2026, 12, 10, 9, 0), PaymentAllocationStatus.ACTIVE, null);
-        allocation(split, b, "1200.00", LocalDateTime.of(2026, 12, 10, 9, 0), PaymentAllocationStatus.ACTIVE, null);
+        // One minute later: allocations sharing a timestamp are tie-broken by id, which is random in a test.
+        allocation(split, b, "1200.00", LocalDateTime.of(2026, 12, 10, 9, 1), PaymentAllocationStatus.ACTIVE, null);
         Payment wrong = posted(CUSTOMER, "500.00", "INR", "UTR-WRONG");
         allocation(wrong, b, "500.00", LocalDateTime.of(2026, 12, 3, 9, 0), PaymentAllocationStatus.UNALLOCATED,
                 LocalDateTime.of(2026, 12, 4, 9, 0));
@@ -316,7 +317,7 @@ class ReceivableReportingTest {
         assertThat(filtered.openingBalanceByCurrency().get("INR")).isEqualByComparingTo("2500.00");
         assertThat(filtered.transactions().getTotalElements()).isEqualTo(3);
         assertThat(filtered.transactions().getContent().get(0).transactionDate())
-                .isEqualTo(LocalDateTime.of(2026, 12, 10, 9, 0));
+                .isEqualTo(LocalDateTime.of(2026, 12, 10, 9, 1));
         assertThat(service.ledger(CUSTOMER, null, null, "PAYMENT_ALLOCATED", null, null, "split", 0, 50, null, null)
                 .transactions().getContent()).hasSize(2);
     }
@@ -425,5 +426,136 @@ class ReceivableReportingTest {
         BigDecimal customerTotal = realTime.customerAging(realTime.filters(null, CUSTOMER, null, null, null, null, null,
                 null, null, null), 0, 20, null, null).page().getContent().get(0).totalOutstanding();
         assertThat(customerTotal).isEqualByComparingTo("1200.00");
+    }
+
+    /**
+     * Financial consistency audit (Payment Tracking vs invoice payment status vs Customer Ledger vs Aging), replayed
+     * through the real Payment Tracking service. A FULLY_APPLIED payment describes the payment, not every invoice of
+     * the customer; a cent-level remainder is a real PARTIALLY_PAID balance (no tolerance); a fully settled customer
+     * stays in the ledger but not in the default aging; a reversal reopens the invoice without a double credit.
+     */
+    @Test
+    void consistencyAudit_paymentApplicationVsInvoiceSettlement_ledgerVsAging() {
+        PaymentService payments = realPaymentService();
+        ReceivableReportingRepository repository = new ReceivableReportingRepository();
+        ReflectionTestUtils.setField(repository, "em", em);
+        ReceivableReportingService realTime = new ReceivableReportingService(repository, clients, Clock.systemDefaultZone());
+
+        LocalDateTime sent = LocalDateTime.now().minusHours(2);
+        LocalDate due = LocalDate.now().plusDays(30);
+        // Customer with two invoices of the same amount and one invoice with a cent-level total.
+        Receivable allocatedTo = invoice(CUSTOMER, "INV-A-F427F6", "5310.00", "USD", due, sent);
+        Receivable sameAmountUnpaid = invoice(CUSTOMER, "INV-A-829F42", "5310.00", "USD", due, sent);
+        Receivable centRemainder = invoice(CUSTOMER, "INV-A-E1BEE6", "21319.63", "USD", due, sent);
+        // A different customer whose only invoice is fully paid.
+        Receivable settledElsewhere = invoice(OTHER, "INV-B-1", "5310.00", "USD", due, sent);
+
+        UUID p1 = postAndAllocate(payments, CUSTOMER, "5310.00", "UTR-AUDIT-1", allocatedTo, "5310.00");
+        UUID p2 = postAndAllocate(payments, CUSTOMER, "21319.00", "UTR-AUDIT-2", centRemainder, "21319.00");
+        UUID p3 = postAndAllocate(payments, OTHER, "5310.00", "UTR-AUDIT-3", settledElsewhere, "5310.00");
+
+        // Payment level: every payment is FULLY_APPLIED with nothing unapplied.
+        for (UUID p : List.of(p1, p2, p3)) {
+            PaymentDtos.PaymentSummary s = payments.detail(p).payment();
+            assertThat(s.status()).isEqualTo(PaymentStatus.POSTED);
+            assertThat(s.applicationState()).isEqualTo(PaymentDtos.ApplicationState.FULLY_APPLIED);
+            assertThat(s.unappliedAmount()).isEqualByComparingTo("0.00");
+        }
+
+        // Invoice level: only the invoice actually allocated is PAID; the same-amount invoice stays OPEN.
+        assertThat(payments.invoiceBalance(allocatedTo.getInvoice().getInvoiceId()).paymentStatus())
+                .isEqualTo(PaymentDtos.InvoicePaymentStatus.PAID);
+        assertThat(payments.invoiceBalance(sameAmountUnpaid.getInvoice().getInvoiceId()).paymentStatus())
+                .isEqualTo(PaymentDtos.InvoicePaymentStatus.OPEN);
+        PaymentDtos.InvoiceBalance cents = payments.invoiceBalance(centRemainder.getInvoice().getInvoiceId());
+        assertThat(cents.paymentStatus()).isEqualTo(PaymentDtos.InvoicePaymentStatus.PARTIALLY_PAID);
+        assertThat(cents.outstandingBalance()).isEqualByComparingTo("0.63");
+
+        // Aging agrees with the stored balances, excludes the PAID invoice and keeps the 0.63 remainder.
+        ReceivableReportingService.AgingFilters today = realTime.filters(null, null, null, null, null, null, null,
+                null, null, null);
+        List<ReceivableReportingDtos.AgingInvoice> lines = realTime.invoiceAging(today, 0, 50, null, null)
+                .page().getContent();
+        assertThat(lines).extracting(ReceivableReportingDtos.AgingInvoice::invoiceNumber)
+                .containsExactlyInAnyOrder("INV-A-829F42", "INV-A-E1BEE6");
+        for (ReceivableReportingDtos.AgingInvoice line : lines) {
+            Receivable stored = receivableRepository.findByInvoiceId(line.invoiceId()).orElseThrow();
+            assertThat(line.outstandingAmount()).as(line.invoiceNumber()).isEqualByComparingTo(stored.getOutstandingBalance());
+            assertThat(line.paymentStatus()).as(line.invoiceNumber())
+                    .isEqualTo(payments.invoiceBalance(line.invoiceId()).paymentStatus());
+        }
+
+        // Customer aging: the customer total equals the sum of its invoice outstanding; the settled customer is absent.
+        List<ReceivableReportingDtos.CustomerAging> customers = realTime.customerAging(today, 0, 50, null, null)
+                .page().getContent();
+        assertThat(customers).extracting(ReceivableReportingDtos.CustomerAging::customerId).containsExactly(CUSTOMER);
+        assertThat(customers.get(0).totalOutstanding()).isEqualByComparingTo("5310.63");
+        assertThat(customers.get(0).invoiceCount()).isEqualTo(2);
+        assertThat(realTime.agingSummary(today).totalsByCurrency()).singleElement().satisfies(t -> {
+            assertThat(t.currency()).isEqualTo("USD");
+            assertThat(t.totalOutstanding()).isEqualByComparingTo("5310.63");
+        });
+
+        // Customer ledger of the settled customer: full history kept, zero outstanding, one paid invoice.
+        ReceivableReportingDtos.LedgerCurrencySummary other = realTime.ledgerSummary(OTHER).currencies().get(0);
+        assertThat(other.totalInvoiced()).isEqualByComparingTo("5310.00");
+        assertThat(other.totalPostedAllocated()).isEqualByComparingTo("5310.00");
+        assertThat(other.totalOutstanding()).isEqualByComparingTo("0.00");
+        assertThat(other.totalUnappliedCash()).isEqualByComparingTo("0.00");
+        assertThat(other.fullyPaidInvoices()).isEqualTo(1);
+        assertThat(other.openInvoices() + other.partiallyPaidInvoices()).isZero();
+        List<ReceivableReportingDtos.LedgerEntry> otherEntries = realTime.ledger(OTHER, null, null, null, null, null,
+                null, 0, 50, null, null).transactions().getContent();
+        assertThat(otherEntries).extracting(ReceivableReportingDtos.LedgerEntry::transactionType).containsExactly(
+                LedgerTransactionType.INVOICE_GENERATED, LedgerTransactionType.PAYMENT_ALLOCATED);
+        assertThat(otherEntries.get(1).runningBalance()).isEqualByComparingTo("0.00");
+
+        // Ledger and aging totals of the open customer agree.
+        ReceivableReportingDtos.LedgerCurrencySummary main = realTime.ledgerSummary(CUSTOMER).currencies().get(0);
+        assertThat(main.totalOutstanding()).isEqualByComparingTo(customers.get(0).totalOutstanding());
+        assertThat(main.fullyPaidInvoices()).isEqualTo(1);
+        assertThat(main.partiallyPaidInvoices()).isEqualTo(1);
+        assertThat(main.openInvoices()).isEqualTo(1);
+
+        // Reversing the 5310 payment reopens its invoice exactly once; nothing is credited twice.
+        tx.execute(s -> payments.requestReversal(p1, "Returned by the bank"));
+        assertThat(payments.detail(p1).payment().status()).isEqualTo(PaymentStatus.REVERSED);
+        assertThat(payments.invoiceBalance(allocatedTo.getInvoice().getInvoiceId()).paymentStatus())
+                .isEqualTo(PaymentDtos.InvoicePaymentStatus.OPEN);
+        assertThat(realTime.customerAging(today, 0, 50, null, null).page().getContent().get(0).totalOutstanding())
+                .isEqualByComparingTo("10620.63");
+        List<ReceivableReportingDtos.LedgerEntry> mainEntries = realTime.ledger(CUSTOMER, null, null, null, null, null,
+                null, 0, 50, null, null).transactions().getContent();
+        assertThat(mainEntries.get(mainEntries.size() - 1).transactionType()).isEqualTo(LedgerTransactionType.PAYMENT_REVERSED);
+        assertThat(mainEntries.get(mainEntries.size() - 1).runningBalance()).isEqualByComparingTo("10620.63");
+        assertThat(realTime.ledgerSummary(CUSTOMER).currencies().get(0).totalOutstanding())
+                .isEqualByComparingTo("10620.63");
+    }
+
+    private PaymentService realPaymentService() {
+        Actor fe = new Actor(1L, "fe@example.com");
+        FinancialActionAuthorizer authorizer = mock(FinancialActionAuthorizer.class);
+        when(authorizer.requirePermission(any())).thenReturn(fe);
+        when(authorizer.currentActor()).thenReturn(fe);
+        CurrencyMasterRepository currencies = mock(CurrencyMasterRepository.class);
+        when(currencies.findByCurrencyCodeIgnoreCase(anyString()))
+                .thenAnswer(inv -> Optional.of(CurrencyMaster.builder().currencyCode(inv.getArgument(0)).build()));
+        org.mockito.Mockito.doAnswer(inv -> Optional.of(
+                Client.builder().clientId(inv.getArgument(0)).clientName("Acme Corp").build()))
+                .when(clients).findById(any());
+        return new PaymentService(paymentRepository, allocationRepository, reversalRepository,
+                eventRepository, documentRepository, receivableRepository, confirmationRepository, invoiceRepository,
+                clients, currencies, authorizer, new PaymentProperties(), new ImapProperties(),
+                new IncomingEmailViews(invoiceRepository, attachmentRepository));
+    }
+
+    private UUID postAndAllocate(PaymentService payments, UUID customer, String amount, String reference,
+                                 Receivable target, String allocation) {
+        UUID id = tx.execute(s -> payments.create(new PaymentDtos.PaymentRequest(customer, new BigDecimal(amount),
+                "USD", LocalDate.now(), null, PaymentMethod.BANK_TRANSFER, null, reference, null, null, null, null)))
+                .payment().paymentId();
+        tx.execute(s -> payments.post(id, new PaymentDtos.PostRequest(List.of(
+                new PaymentDtos.AllocationLine(target.getInvoice().getInvoiceId(), new BigDecimal(allocation))), null)));
+        return id;
     }
 }

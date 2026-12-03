@@ -8,9 +8,10 @@ import com.AccountReceivableManagement.entity.incoming_email.IncomingEmail;
 import com.AccountReceivableManagement.entity.incoming_email.IncomingEmailAttachment;
 import com.AccountReceivableManagement.entity.incoming_email.PaymentConfirmation;
 import com.AccountReceivableManagement.entity.invoice_generation.Invoice;
+import com.AccountReceivableManagement.repo.collections.CustomerFollowUpCommunicationRepository;
 import com.AccountReceivableManagement.repo.incoming_email.IncomingEmailAttachmentRepository;
 import com.AccountReceivableManagement.repo.invoice_generation.InvoiceRepository;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
@@ -18,11 +19,39 @@ import java.util.UUID;
 
 /** Entity-to-DTO mapping shared by the incoming email, payment confirmation and customer issue services. */
 @Component
-@RequiredArgsConstructor
 public class IncomingEmailViews {
 
     private final InvoiceRepository invoiceRepository;
     private final IncomingEmailAttachmentRepository attachmentRepository;
+    /** Null only where no follow-up email can exist (callers that do not need the follow-up link). */
+    private final CustomerFollowUpCommunicationRepository communicationRepository;
+
+    public IncomingEmailViews(InvoiceRepository invoiceRepository,
+                              IncomingEmailAttachmentRepository attachmentRepository) {
+        this(invoiceRepository, attachmentRepository, null);
+    }
+
+    @Autowired
+    public IncomingEmailViews(InvoiceRepository invoiceRepository,
+                              IncomingEmailAttachmentRepository attachmentRepository,
+                              CustomerFollowUpCommunicationRepository communicationRepository) {
+        this.invoiceRepository = invoiceRepository;
+        this.attachmentRepository = attachmentRepository;
+        this.communicationRepository = communicationRepository;
+    }
+
+    /** The follow-up email an incoming email replies to, or null. */
+    public IncomingEmailDtos.FollowUpReply followUpReply(IncomingEmail e) {
+        if (e.getRelatedFollowUpCommunicationId() == null || communicationRepository == null) {
+            return null;
+        }
+        return communicationRepository.findById(e.getRelatedFollowUpCommunicationId())
+                .map(c -> new IncomingEmailDtos.FollowUpReply(c.getCustomerFollowUpCommunicationId(),
+                        c.getMessageId(), c.getMessageId(), c.getCustomerFollowUpId(), c.getClientId(),
+                        c.getClientName(), c.getInvoiceId(), c.getInvoiceNumber(), c.getPaymentPromiseId(),
+                        c.getSubject(), c.getSentAt()))
+                .orElse(null);
+    }
 
     public IncomingEmailDtos.InvoiceRef invoiceRef(UUID invoiceId) {
         if (invoiceId == null) {
@@ -56,7 +85,8 @@ public class IncomingEmailViews {
         return new IncomingEmailDtos.IncomingEmailSummary(e.getIncomingEmailId(), e.getFromAddress(), e.getFromName(),
                 e.getSubject(), e.getReceivedAt(), e.getProcessingStatus(), e.getClassification(), e.getMatchOutcome(),
                 e.getMatchedInvoiceId(), invoiceNumber,
-                (int) attachmentRepository.countByIncomingEmailIdAndAcceptedTrue(e.getIncomingEmailId()));
+                (int) attachmentRepository.countByIncomingEmailIdAndAcceptedTrue(e.getIncomingEmailId()),
+                followUpReply(e));
     }
 
     static IncomingEmailDtos.PaymentConfirmationSummary confirmation(PaymentConfirmation p) {

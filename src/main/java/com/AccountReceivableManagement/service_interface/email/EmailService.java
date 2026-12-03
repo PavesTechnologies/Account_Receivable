@@ -27,6 +27,22 @@ public interface EmailService {
     String sendReply(String to, String subject, String body, String inReplyTo, String references,
                      java.util.List<EmailAttachment> attachments);
 
+    /**
+     * Sends a new plain-text message (customer follow-up emails) through the same SMTP provider, under the
+     * {@code Message-ID} the caller obtained from {@link #newMessageId()} and already recorded - so a customer reply
+     * can be matched even if the outcome of this call is lost. {@code cc} may be empty. Returns the Message-ID that
+     * was sent; throws {@link EmailDeliveryException} on any failure. Implemented by the SMTP and local-demo
+     * services; any other implementation does not support it.
+     */
+    default String sendMessage(String messageId, String to, java.util.List<String> cc, String subject, String body) {
+        throw new UnsupportedOperationException("This email service cannot send follow-up emails.");
+    }
+
+    /** A new, globally unique RFC 5322 Message-ID ({@code <...>}) for {@link #sendMessage}. */
+    default String newMessageId() {
+        return "<" + java.util.UUID.randomUUID() + ".follow-up@accounts-receivable.invalid>";
+    }
+
     /** One attachment of {@link #sendReply}. */
     record EmailAttachment(String fileName, byte[] content, String contentType) {
     }

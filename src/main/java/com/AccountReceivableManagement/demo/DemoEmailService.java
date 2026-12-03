@@ -36,6 +36,13 @@ public class DemoEmailService implements EmailService {
         return MESSAGE_ID_PREFIX + UUID.randomUUID();
     }
 
+    /** Returns the caller's id unchanged: the follow-up records SIMULATED, so it is never mistaken for a real send. */
+    @Override
+    public String sendMessage(String messageId, String to, java.util.List<String> cc, String subject, String body) {
+        log.warn("[local-demo] Email NOT sent: delivery simulated, no SMTP connection is made (1 message suppressed).");
+        return messageId;
+    }
+
     @Override
     public boolean isSimulated() {
         return true;

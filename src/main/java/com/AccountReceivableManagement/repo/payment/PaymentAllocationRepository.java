@@ -34,4 +34,15 @@ public interface PaymentAllocationRepository extends JpaRepository<PaymentAlloca
             + "AND a.status = com.AccountReceivableManagement.entity_enums.payment.PaymentAllocationStatus.ACTIVE "
             + "AND p.status = com.AccountReceivableManagement.entity_enums.payment.PaymentStatus.POSTED")
     BigDecimal sumPostedByReceivable(@Param("receivableId") UUID receivableId);
+
+    /**
+     * The individual allocations behind {@link #sumPostedByReceivable} (same ACTIVE + POSTED rule), for
+     * Promise-to-Pay attribution: rows of [receivableId, amount, allocatedAt, paymentDate, paymentAllocationId].
+     */
+    @Query("SELECT a.receivableId, a.amount, a.allocatedAt, p.paymentDate, a.paymentAllocationId "
+            + "FROM PaymentAllocation a, Payment p WHERE p.paymentId = a.paymentId "
+            + "AND a.receivableId IN :receivableIds "
+            + "AND a.status = com.AccountReceivableManagement.entity_enums.payment.PaymentAllocationStatus.ACTIVE "
+            + "AND p.status = com.AccountReceivableManagement.entity_enums.payment.PaymentStatus.POSTED")
+    List<Object[]> findPostedByReceivables(@Param("receivableIds") java.util.Collection<UUID> receivableIds);
 }

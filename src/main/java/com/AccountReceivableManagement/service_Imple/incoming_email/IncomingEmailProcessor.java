@@ -58,6 +58,8 @@ public class IncomingEmailProcessor {
     private final InvoiceReplyMatcher matcher;
     private final ImapProperties properties;
     private final TransactionTemplate transactionTemplate;
+    /** Relates replies to customer follow-up emails; null where no follow-up email can exist. */
+    private final FollowUpReplyLinker followUpReplyLinker;
 
     public IncomingEmailProcessor(IncomingEmailRepository incomingEmailRepository,
                                   IncomingEmailAttachmentRepository attachmentRepository,
@@ -68,6 +70,22 @@ public class IncomingEmailProcessor {
                                   InvoiceReplyMatcher matcher,
                                   ImapProperties properties,
                                   PlatformTransactionManager transactionManager) {
+        this(incomingEmailRepository, attachmentRepository, paymentConfirmationRepository, customerIssueRepository,
+                customerIssueEventRepository, invoiceRepository, matcher, properties, transactionManager, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public IncomingEmailProcessor(IncomingEmailRepository incomingEmailRepository,
+                                  IncomingEmailAttachmentRepository attachmentRepository,
+                                  PaymentConfirmationRepository paymentConfirmationRepository,
+                                  CustomerIssueRepository customerIssueRepository,
+                                  CustomerIssueEventRepository customerIssueEventRepository,
+                                  InvoiceRepository invoiceRepository,
+                                  InvoiceReplyMatcher matcher,
+                                  ImapProperties properties,
+                                  PlatformTransactionManager transactionManager,
+                                  FollowUpReplyLinker followUpReplyLinker) {
+        this.followUpReplyLinker = followUpReplyLinker;
         this.incomingEmailRepository = incomingEmailRepository;
         this.attachmentRepository = attachmentRepository;
         this.paymentConfirmationRepository = paymentConfirmationRepository;
@@ -125,7 +143,14 @@ public class IncomingEmailProcessor {
         email.setProcessingError(null);
         email.setNextRetryAt(null);
 
+        // A reply to a customer follow-up email: relationship only - classification and review below are unchanged.
+        String followUp = followUpReplyLinker != null ? followUpReplyLinker.link(email) : null;
+        if (followUp != null) {
+            email.setMatchDetail(truncate(match.detail() == null ? followUp : match.detail() + " " + followUp, 500));
+        }
+
         if (match.outcome() == EmailMatchOutcome.UNMATCHED
+                && email.getRelatedFollowUpCommunicationId() == null
                 && !matcher.isAnyKnownClientAddress(email.getFromAddress())
                 && !matcher.mentionsInvoiceNumber(email)) {
             return ignore(email, IgnoreReason.UNRELATED);

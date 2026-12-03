@@ -1,6 +1,7 @@
 package com.AccountReceivableManagement.service_Imple.incoming_email;
 
 import com.AccountReceivableManagement.entity.client_entity.Client;
+import com.AccountReceivableManagement.entity.collections.CustomerFollowUpCommunication;
 import com.AccountReceivableManagement.entity.incoming_email.CustomerIssue;
 import com.AccountReceivableManagement.entity.incoming_email.IncomingEmail;
 import com.AccountReceivableManagement.entity.invoice_generation.Invoice;
@@ -8,11 +9,12 @@ import com.AccountReceivableManagement.entity.invoice_generation.InvoiceDelivery
 import com.AccountReceivableManagement.entity_enums.incoming_email.EmailMatchOutcome;
 import com.AccountReceivableManagement.entity_enums.invoice_generation.InvoiceDeliveryStatus;
 import com.AccountReceivableManagement.repo.client.ClientRepository;
+import com.AccountReceivableManagement.repo.collections.CustomerFollowUpCommunicationRepository;
 import com.AccountReceivableManagement.repo.incoming_email.CustomerIssueRepository;
 import com.AccountReceivableManagement.repo.incoming_email.IncomingEmailRepository;
 import com.AccountReceivableManagement.repo.invoice_generation.InvoiceDeliveryRepository;
 import com.AccountReceivableManagement.repo.invoice_generation.InvoiceRepository;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -29,7 +31,8 @@ import java.util.regex.Pattern;
 /**
  * Finds the AR invoice an incoming email answers, strictly in this order:
  * <ol>
- *   <li>{@code In-Reply-To} = the Message-ID of a sent invoice email ({@code invoice_delivery.provider_message_id});</li>
+ *   <li>{@code In-Reply-To} = the Message-ID of a sent invoice email ({@code invoice_delivery.provider_message_id}),
+ *       or of a customer follow-up email about an invoice ({@code customer_follow_up_communication.message_id});</li>
  *   <li>{@code References} containing such a Message-ID;</li>
  *   <li>thread correlation: a resolution email AR sent for an issue, or an earlier client email already matched;</li>
  *   <li>an invoice number in the subject or body - only for invoices that were actually sent.</li>
@@ -39,7 +42,6 @@ import java.util.regex.Pattern;
  * header link contradicted by another invoice number in the subject, is AMBIGUOUS_MATCH; nothing is guessed.
  */
 @Component
-@RequiredArgsConstructor
 public class InvoiceReplyMatcher {
 
     /** AR invoice numbers ("INV-" prefix); only numbers that exist are used. */
@@ -55,6 +57,28 @@ public class InvoiceReplyMatcher {
     private final ClientRepository clientRepository;
     private final IncomingEmailRepository incomingEmailRepository;
     private final CustomerIssueRepository customerIssueRepository;
+    /** Emails sent from customer follow-ups; null where none can exist. */
+    private final CustomerFollowUpCommunicationRepository communicationRepository;
+
+    public InvoiceReplyMatcher(InvoiceDeliveryRepository invoiceDeliveryRepository, InvoiceRepository invoiceRepository,
+                               ClientRepository clientRepository, IncomingEmailRepository incomingEmailRepository,
+                               CustomerIssueRepository customerIssueRepository) {
+        this(invoiceDeliveryRepository, invoiceRepository, clientRepository, incomingEmailRepository,
+                customerIssueRepository, null);
+    }
+
+    @Autowired
+    public InvoiceReplyMatcher(InvoiceDeliveryRepository invoiceDeliveryRepository, InvoiceRepository invoiceRepository,
+                               ClientRepository clientRepository, IncomingEmailRepository incomingEmailRepository,
+                               CustomerIssueRepository customerIssueRepository,
+                               CustomerFollowUpCommunicationRepository communicationRepository) {
+        this.invoiceDeliveryRepository = invoiceDeliveryRepository;
+        this.invoiceRepository = invoiceRepository;
+        this.clientRepository = clientRepository;
+        this.incomingEmailRepository = incomingEmailRepository;
+        this.customerIssueRepository = customerIssueRepository;
+        this.communicationRepository = communicationRepository;
+    }
 
     public record Match(EmailMatchOutcome outcome, UUID invoiceId, UUID clientId, String detail) {
         static Match of(EmailMatchOutcome outcome, Invoice invoice, String detail) {
@@ -169,6 +193,14 @@ public class InvoiceReplyMatcher {
         for (InvoiceDelivery delivery : invoiceDeliveryRepository.findByProviderMessageIdIn(ids)) {
             if (DELIVERED.contains(delivery.getStatus())) {
                 invoices.add(delivery.getInvoiceId());
+            }
+        }
+        // A customer follow-up email about an invoice: the reply names its Message-ID, which proves it was sent.
+        if (communicationRepository != null) {
+            for (CustomerFollowUpCommunication sent : communicationRepository.findByMessageIdIn(ids)) {
+                if (sent.getInvoiceId() != null) {
+                    invoices.add(sent.getInvoiceId());
+                }
             }
         }
         return invoices;
