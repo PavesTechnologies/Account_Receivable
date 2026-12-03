@@ -44,11 +44,12 @@ Derived on read (`GET /api/projects/{pmsProjectId}/milestones` now returns `bill
 
    What is still enforced: `billable = false` **or** `billingReadiness = NOT_BILLABLE` is refused outright. PMS states
    "never billable" through either of them and the two can disagree, so the stricter wins; `NOT_BILLABLE` is a verdict, not
-   a stage, and never becomes `READY_FOR_BILLING` by waiting (only `NOT_READY`, or a missing value, mean "not yet"). Also,
-   and the plan as a whole must contain **at least one** milestone that can start billing - one that is `READY_FOR_BILLING`,
-   or one already frozen. A plan made entirely of not-yet-ready milestones is refused: approving it would start nothing and
-   is indistinguishable from a mistake. The rule lives in `BillingMilestonePlanServiceImpl`: `notBillableReason` (selection),
-   `ineligibilityReason` (billing time), `requireAtLeastOneReadyMilestone` (the plan-level rule).
+   a stage, and never becomes `READY_FOR_BILLING` by waiting (only `NOT_READY`, or a missing value, mean "not yet").
+
+   **Saving never requires a ready milestone - not even one.** A plan is normally laid out before PMS has marked anything
+   ready, so a plan of entirely `NOT_READY` milestones saves and waits as a DRAFT. The "at least one milestone that can
+   start billing" rule applies at **approval** only (rule 6). The rules live in `BillingMilestonePlanServiceImpl`:
+   `notBillableReason` (selection), `ineligibilityReason` (billing time), `requireAtLeastOneReadyMilestone` (approval).
 2. **Partial allocation:** each entry is 0 < % <= 100 with at most 2 decimals; the percentages of the plan total at most 100
    (no longer exactly 100). A percentage is a share of the plan's `totalContractValue`, the same convention as the other
    structures. Amount = `total * % / 100`, HALF_EVEN, 2 decimals; every amount must be > 0. The last entry no longer absorbs
@@ -65,7 +66,12 @@ Derived on read (`GET /api/projects/{pmsProjectId}/milestones` now returns `bill
    entries still `RESERVED`, submission and approval of the configuration re-check eligibility by the same selection rule as
    rule 1: a milestone PMS has since deleted or made `billable = false` blocks submit/approve until it is removed from the
    plan. A milestone merely taken out of `READY_FOR_BILLING` does **not** block it (changed) - that entry just waits at
-   `SCHEDULED`. Submit/approve is blocked only if this leaves the plan with no ready and no frozen milestone at all.
+   `SCHEDULED`.
+
+   **Approval additionally requires at least one milestone that can start billing** - one `READY_FOR_BILLING`, or one
+   already frozen. Approving a plan where nothing is ready would start nothing and leave the configuration APPROVED+ACTIVE
+   with no billable content. Note this runs in `approve` only, not in `submitForApproval`, so a configuration can be
+   submitted while it waits for PMS and is held at the approval step.
 
 ## Business decisions still needed
 

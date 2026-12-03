@@ -790,7 +790,11 @@ public class BillingMilestonePlanServiceImpl implements BillingMilestonePlanServ
             }
         }
 
-        requireAtLeastOneReadyMilestone(found.values(), frozenMilestoneIds);
+        // NO readiness requirement here, not even "at least one ready": saving a plan must work on a project where PMS
+        // has not marked anything ready yet, which is the normal state when the contract is first laid out. The plan is
+        // then completed and corrected freely while it is a DRAFT. The "at least one milestone that can start billing"
+        // rule belongs to APPROVAL (revalidateMilestoneClaims), the point from which the configuration is supposed to
+        // produce billing.
 
         List<Long> candidateIds = milestoneIds.stream().filter(id -> !frozenMilestoneIds.contains(id)).toList();
         if (!candidateIds.isEmpty()) {
@@ -934,14 +938,17 @@ public class BillingMilestonePlanServiceImpl implements BillingMilestonePlanServ
     }
 
     /**
-     * The plan-level readiness rule: a MILESTONES plan must contain at least ONE milestone that can start billing - one
-     * PMS marks READY_FOR_BILLING, or one whose billing has already started (frozen; PMS no longer decides anything about
-     * it). The others may be anywhere in their PMS lifecycle and simply wait: each occurrence is held at SCHEDULED until
-     * its own milestone is ready and completed, then progresses on its own.
+     * The APPROVAL-TIME readiness rule: when a MILESTONES configuration is approved it must contain at least ONE milestone
+     * that can start billing - one PMS marks READY_FOR_BILLING, or one whose billing has already started (frozen; PMS no
+     * longer decides anything about it). The others may be anywhere in their PMS lifecycle and simply wait: each occurrence
+     * is held at SCHEDULED until its own milestone is ready and completed, then progresses on its own.
      *
-     * Why a plan cannot be made entirely of not-yet-ready milestones: approving one would start nothing at all, and the
-     * configuration would sit APPROVED+ACTIVE with no billable content - indistinguishable from a mistake. Requiring one
-     * live milestone keeps an approved configuration meaningful while letting the rest of the contract be planned up front.
+     * Deliberately NOT applied when the plan is saved. A plan is normally laid out before PMS has marked anything ready -
+     * that is the whole point of planning the contract up front - so create and update accept a plan of entirely
+     * not-yet-ready milestones and it waits as a DRAFT. Approving such a plan is what makes no sense: it would start
+     * nothing and leave the configuration APPROVED+ACTIVE with no billable content, indistinguishable from a mistake.
+     *
+     * Called only from {@link #revalidateMilestoneClaims}, which runs from BillingConfigurationServiceImpl.approve.
      */
     private void requireAtLeastOneReadyMilestone(
             Collection<ProjectMilestoneReference> milestones, Set<Long> frozenMilestoneIds) {
@@ -954,9 +961,9 @@ public class BillingMilestonePlanServiceImpl implements BillingMilestonePlanServ
                         + (milestone.getBillingReadiness() == null ? "unknown" : milestone.getBillingReadiness()))
                 .collect(Collectors.joining(", "));
         throw new GlobalExceptionHandler.ValidationException(
-                "A Milestone Plan needs at least one milestone that PMS has marked ready for billing (READY_FOR_BILLING). "
-                        + "None of the selected milestones is ready yet (" + waiting + "). Add one that is ready - the "
-                        + "others can stay in the plan and will be billed by themselves once PMS marks them ready.");
+                "This configuration cannot be approved yet: none of its milestones is ready for billing in PMS ("
+                        + waiting + "). The plan can be saved and kept as it is - approve it once PMS marks at least one "
+                        + "of these READY_FOR_BILLING. The rest will then be billed by themselves as they become ready.");
     }
 
     private static String describe(ProjectMilestoneReference milestone) {
