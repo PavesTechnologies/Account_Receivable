@@ -1705,14 +1705,15 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
 
         // Delete child configurations first
         
-        // Handle Milestone Plan and its Payment Entries
-        billingMilestonePlanRepository.findByBillingConfigurationAndIsActiveTrue(configuration)
-                .ifPresent(milestonePlan -> {
-                    // Delete Payment Entries first (child of Milestone Plan)
-                    billingPaymentEntryRepository.deleteByMilestonePlan(milestonePlan);
-                    // Then delete Milestone Plan (child of BillingConfiguration)
-                    billingMilestonePlanRepository.delete(milestonePlan);
-                });
+        // Handle Milestone Plans and their Payment Entries. ALL of them, not just the active one: a plan is deleted by
+        // deactivating it, so a configuration can hold deactivated plans as well, and each one keeps a non-null foreign
+        // key to the configuration - leaving them behind makes the delete below fail on that foreign key.
+        for (var milestonePlan : billingMilestonePlanRepository.findByBillingConfiguration(configuration)) {
+            // Delete Payment Entries first (child of Milestone Plan)
+            billingPaymentEntryRepository.deleteByMilestonePlan(milestonePlan);
+            // Then delete Milestone Plan (child of BillingConfiguration)
+            billingMilestonePlanRepository.delete(milestonePlan);
+        }
 
         billingFixedPriceRepository
                 .deleteByBillingConfiguration(configuration);

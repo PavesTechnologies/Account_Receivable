@@ -91,4 +91,34 @@ public interface BillingSnapshotService {
      */
     com.AccountReceivableManagement.dto.billing_data_acquisition.SnapshotRebuildResult rebuildBillingSnapshotWithAudit(
             UUID billingSnapshotId);
+
+    /**
+     * Read-only: what a refresh of {@code billingSnapshotId} would change, for the user to confirm. Re-reads
+     * the authoritative source systems for the snapshot's own configuration and period (its own records plus
+     * any still-unclaimed ones; other batches' records are never pulled in), prices them exactly as
+     * {@link #confirmSnapshotRefresh} would, and reports the added, removed and re-priced lines with the
+     * resulting subtotal and total - without writing anything.
+     *
+     * <p>Allowed only while the snapshot is {@code READY_FOR_TAX} and has no invoice: at that point no tax has
+     * been calculated and nothing has gone to the client, so correcting the snapshot in place is safe. Any
+     * other status is reported as {@code refreshAllowed=false} with a reason rather than as an error; once tax
+     * is calculated or an invoice exists, newly approved records belong in a new batch
+     * ({@link #createIncrementalBatch}) instead.</p>
+     */
+    ApiResponse<com.AccountReceivableManagement.dto.billing_data_acquisition.SnapshotRefreshPreviewDto>
+            previewSnapshotRefresh(UUID billingSnapshotId);
+
+    /**
+     * Applies the refresh previewed by {@link #previewSnapshotRefresh}: replaces the snapshot's items with the
+     * freshly acquired ones and recomputes {@code subtotal}, {@code expenseAmount} and {@code totalAmount} in
+     * place. The snapshot keeps its id, number, batch sequence, configuration, period and
+     * {@code READY_FOR_TAX} status, so the unchanged tax and invoicing flow runs afterwards as usual.
+     *
+     * <p>{@code confirmationToken} must be the one the preview returned. It is re-derived from a fresh
+     * acquisition here; if the source data or the snapshot changed in between, the token no longer matches and
+     * the refresh is refused so the user can review the new outcome first. The same status and invoice guards
+     * as the preview apply, re-checked inside the write transaction.</p>
+     */
+    ApiResponse<BillingSnapshotResponseDto> confirmSnapshotRefresh(UUID billingSnapshotId,
+            String confirmationToken);
 }
