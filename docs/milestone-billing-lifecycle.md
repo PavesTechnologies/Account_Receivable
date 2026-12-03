@@ -46,10 +46,12 @@ Derived on read (`GET /api/projects/{pmsProjectId}/milestones` now returns `bill
    "never billable" through either of them and the two can disagree, so the stricter wins; `NOT_BILLABLE` is a verdict, not
    a stage, and never becomes `READY_FOR_BILLING` by waiting (only `NOT_READY`, or a missing value, mean "not yet").
 
-   **Saving never requires a ready milestone - not even one.** A plan is normally laid out before PMS has marked anything
-   ready, so a plan of entirely `NOT_READY` milestones saves and waits as a DRAFT. The "at least one milestone that can
-   start billing" rule applies at **approval** only (rule 6). The rules live in `BillingMilestonePlanServiceImpl`:
-   `notBillableReason` (selection), `ineligibilityReason` (billing time), `requireAtLeastOneReadyMilestone` (approval).
+   **No step of the configuration lifecycle requires a ready milestone - not saving, not submitting, not approving.** A
+   plan is normally laid out and signed off before PMS has marked anything ready; a plan of entirely `NOT_READY`
+   milestones saves, submits and approves, and each occurrence then waits at `SCHEDULED` until its own milestone is
+   ready. Readiness is a per-milestone, billing-time gate and nothing else. Two rules remain, both in
+   `BillingMilestonePlanServiceImpl`: `notBillableReason` (selection and re-validation - `billable = false` or
+   `NOT_BILLABLE`) and `ineligibilityReason` (billing time, the scheduler).
 2. **Partial allocation:** each entry is 0 < % <= 100 with at most 2 decimals; the percentages of the plan total at most 100
    (no longer exactly 100). A percentage is a share of the plan's `totalContractValue`, the same convention as the other
    structures. Amount = `total * % / 100`, HALF_EVEN, 2 decimals; every amount must be > 0. The last entry no longer absorbs
@@ -59,7 +61,34 @@ Derived on read (`GET /api/projects/{pmsProjectId}/milestones` now returns `bill
    entry back unchanged (percentage, billing date, sequence) and cannot change the total contract value or the payment
    structure once any entry is frozen. New entries are added; the remaining balance is `total - frozen amounts`.
 4. **No duplicate billing:** a milestone with an entry in billing/invoiced state - in *any* configuration, whatever its status,
-   EXPIRED included - cannot be selected again. A milestone reserved by another live plan is still rejected (existing rule).
+   EXPIRED and REJECTED included - cannot be selected again. A milestone merely *reserved* by another configuration is
+   rejected only while that configuration still holds it (`BillingPaymentEntryRepository.CONFIGURATION_HOLDS_ITS_MILESTONES`):
+
+   | Other configuration | Holds its unbilled milestones? |
+   |---|---|
+   | DRAFT / PENDING_APPROVAL / APPROVED | yes |
+   | `approvalStatus = REJECTED` | no (changed) |
+   | `manuallyDeactivated = true` | no (changed) |
+   | `billingStatus = EXPIRED` | no |
+
+   `manuallyDeactivated` was added because deactivation is **terminal, not a pause**:
+   `BillingConfigurationServiceImpl.deactivateBillingConfiguration` deactivates every `SCHEDULED` and `TAX_PENDING`
+   occurrence, `BillingConfigurationStatusScheduler` is explicitly told not to reactivate the configuration, and no
+   endpoint reactivates it. It will never bill its remaining milestones and cannot be edited, so a Finance Executive
+   must build the replacement from scratch - which was impossible while the dead configuration held the milestones.
+
+   **The rule is not keyed on `billingStatus = INACTIVE`**, and must not be: INACTIVE is also the state of every DRAFT
+   and PENDING_APPROVAL configuration, and of an APPROVED one before its `effectiveFrom` (the status scheduler
+   activates it on that date). All of those intend to bill, so releasing on INACTIVE would let two configurations
+   reserve one milestone and then both bill it.
+
+   REJECTED was added because a refused setup is normally *replaced*, and while it held its milestones the replacement
+   could not be created at all - the only ways out were deleting it or editing it onto other milestones. It can still be
+   edited back to DRAFT ("allow correction and resubmission",
+   `BillingConfigurationServiceImpl.handleApprovalStateTransition`); it then re-takes its milestones like any other plan,
+   and if somebody has taken one meanwhile, submit/approve says so (`revalidateMilestoneClaims`). Note `INACTIVE` is a
+   `billingStatus` and is **not** `EXPIRED`: an INACTIVE DRAFT or APPROVED configuration still holds its milestones.
+
    The milestone rows are locked `FOR UPDATE` (ascending id) before these checks, so concurrent saves are serialised.
 5. **Delete:** a plan with any frozen entry cannot be deleted (it would release milestones already being billed).
 6. **PMS changes after reservation:** frozen entries are unaffected (what has been billed no longer depends on PMS). For
@@ -68,10 +97,11 @@ Derived on read (`GET /api/projects/{pmsProjectId}/milestones` now returns `bill
    plan. A milestone merely taken out of `READY_FOR_BILLING` does **not** block it (changed) - that entry just waits at
    `SCHEDULED`.
 
-   **Approval additionally requires at least one milestone that can start billing** - one `READY_FOR_BILLING`, or one
-   already frozen. Approving a plan where nothing is ready would start nothing and leave the configuration APPROVED+ACTIVE
-   with no billable content. Note this runs in `approve` only, not in `submitForApproval`, so a configuration can be
-   submitted while it waits for PMS and is held at the approval step.
+   **Approval does not require any ready milestone** (changed; a short-lived "at least one `READY_FOR_BILLING`" rule was
+   removed). Approval is Finance signing off the agreed billing terms, and how far PMS has got with the work is not part
+   of those terms - the setup is simply not finished until the manager approves it, which normally happens before any
+   milestone is delivered. Approving an all-`NOT_READY` plan bills nothing early: every occurrence is held at `SCHEDULED`
+   by the scheduler gate (rule 7 / Phase 4A.1) until its own milestone is ready and completed.
 
 ## Business decisions still needed
 
@@ -110,8 +140,9 @@ Derived on read (`GET /api/projects/{pmsProjectId}/milestones` now returns `bill
   locks first and derives frozen entries with the same rule as update/delete (no plain `findEntriesInBilling` read), then locks the
   milestone rows, then refuses a milestone another configuration has billed or has billing under way for (expired ones
   included; the plan's own frozen entries are exempt), then the live-claim conflict check. `findMilestoneAssignmentRows` now follows
-  the claim rule: an EXPIRED configuration's rows are listed only once billing has started (invoiced flag or TAX_PENDING /
-  TAX_CALCULATED / INVOICED), so an expired unbilled configuration no longer reserves a milestone in the list. The frozen rule
+  the claim rule: an EXPIRED, REJECTED or manually deactivated configuration's rows are listed only once billing has started (invoiced flag or
+  TAX_PENDING / TAX_CALCULATED / INVOICED), so such a configuration no longer reserves a milestone in the list - the picker and
+  the save rule therefore never disagree (`MilestoneClaimByConfigurationStatusTest` pins both queries against H2). The frozen rule
   exists once in Java (`billingStarted` / `singleDayOccurrences` / `isFrozen`, status list `IN_BILLING_STATUSES`) and once as a shared
   JPQL definition (`OCCURRENCE_OF_ENTRY` + `BILLING_STARTED` constants in `BillingPaymentEntryRepository`, Phase 4B.10) used by
   `findEntriesInBilling`, `findBilledAssignments` and `findMilestoneAssignmentRows`; H2 parity tests classify every

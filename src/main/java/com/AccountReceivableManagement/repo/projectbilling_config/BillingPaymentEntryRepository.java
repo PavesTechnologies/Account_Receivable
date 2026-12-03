@@ -38,6 +38,34 @@ public interface BillingPaymentEntryRepository extends JpaRepository<BillingPaym
     /** Billing has started for the occurrence {@code s}: it is flagged invoiced or is in one of {@code :inBillingStatuses}. */
     String BILLING_STARTED = "(s.isInvoiced = true or s.periodStatus in :inBillingStatuses)";
 
+    /**
+     * The configuration {@code c} still reserves the milestones of its plan. Two states let go of them:
+     * <ul>
+     *   <li>{@code billingStatus = EXPIRED} - the configuration is over (project end date or effectiveTo passed);</li>
+     *   <li>{@code approvalStatus = REJECTED} - Finance has refused it, so it is not going to bill anything as it
+     *       stands. A rejected configuration is normally replaced rather than corrected, and holding the milestones
+     *       made the replacement impossible to create. It can still be edited back to DRAFT
+     *       (BillingConfigurationServiceImpl.handleApprovalStateTransition), and it then has to re-take its milestones
+     *       like any other plan - submit/approve re-check the claims, so a milestone taken meanwhile is reported there.</li>
+     *   <li>{@code manuallyDeactivated = true} - an approved configuration somebody switched off. That is a terminal
+     *       state, not a pause: {@code deactivateBillingConfiguration} deactivates every SCHEDULED and TAX_PENDING
+     *       occurrence, {@code BillingConfigurationStatusScheduler} is told never to reactivate it, and no endpoint
+     *       reactivates it either, so its remaining milestones would never be billed by it. A Finance Executive has to
+     *       build the replacement from scratch, and while this one held the milestones that was impossible.</li>
+     * </ul>
+     * Deliberately NOT keyed on {@code billingStatus = INACTIVE}: INACTIVE is also the state of every DRAFT and
+     * PENDING_APPROVAL configuration, and of an APPROVED one whose {@code effectiveFrom} is still in the future. Those
+     * all intend to bill, so releasing on INACTIVE would let two configurations reserve one milestone and then both
+     * bill it.
+     *
+     * A milestone whose billing has actually STARTED is a separate matter and is never released by any of these states -
+     * see {@link #findBilledAssignments}, which ignores them all.
+     */
+    String CONFIGURATION_HOLDS_ITS_MILESTONES =
+            "(c.billingStatus <> com.AccountReceivableManagement.entity_enums.projectbilling_config.BillingConfigurationStatus.EXPIRED "
+            + "and c.approvalStatus <> com.AccountReceivableManagement.entity_enums.projectbilling_config.ApprovalStatus.REJECTED "
+            + "and c.manuallyDeactivated = false)";
+
     List<BillingPaymentEntry> findByMilestonePlanAndIsActiveTrueOrderBySequenceAsc(BillingMilestonePlan milestonePlan);
 
     List<BillingPaymentEntry> findByMilestonePlanAndIsActiveTrue(BillingMilestonePlan milestonePlan);
@@ -48,27 +76,19 @@ public interface BillingPaymentEntryRepository extends JpaRepository<BillingPaym
 
     /**
      * Active payment entries of OTHER billing configurations that already claim any of the given PMS milestones. "Other
-     * live configuration" means the entry and its plan are active and the owning configuration is not EXPIRED (DRAFT,
-     * PENDING_APPROVAL, APPROVED and REJECTED configurations all hold their milestones). A REJECTED configuration can
-     * return to DRAFT on edit ("allow correction and resubmission"), so releasing its milestones would let it come back
-     * with a claim somebody else has meanwhile taken; it releases them only by being edited to other milestones, deleted
-     * or expired. (Business rule to be confirmed - see the Phase 2.1 report.)
+     * live configuration" means the entry and its plan are active and the configuration still holds its milestones -
+     * DRAFT, PENDING_APPROVAL and APPROVED do; EXPIRED and REJECTED do not (see
+     * {@link #CONFIGURATION_HOLDS_ITS_MILESTONES}).
      *
      * A locking read (SELECT ... FOR SHARE) on purpose: MySQL's default REPEATABLE READ would otherwise answer from the
      * transaction's snapshot and miss a plan another transaction committed a moment ago.
      */
     @Lock(LockModeType.PESSIMISTIC_READ)
-    @Query("""
-            select e from BillingPaymentEntry e
-              join e.milestonePlan p
-              join p.billingConfiguration c
-             where e.pmsMilestoneId in :milestoneIds
-               and e.isActive = true
-               and p.isActive = true
-               and c.billingConfigurationId <> :billingConfigurationId
-               and c.billingStatus <> com.AccountReceivableManagement.entity_enums.projectbilling_config.BillingConfigurationStatus.EXPIRED
-             order by e.pmsMilestoneId asc
-            """)
+    @Query("select e from BillingPaymentEntry e join e.milestonePlan p join p.billingConfiguration c "
+            + "where e.pmsMilestoneId in :milestoneIds and e.isActive = true and p.isActive = true "
+            + "and c.billingConfigurationId <> :billingConfigurationId "
+            + "and " + CONFIGURATION_HOLDS_ITS_MILESTONES + " "
+            + "order by e.pmsMilestoneId asc")
     List<BillingPaymentEntry> findActiveAssignmentsInOtherConfigurations(
             @Param("milestoneIds") Collection<Long> milestoneIds,
             @Param("billingConfigurationId") UUID billingConfigurationId);
@@ -129,10 +149,10 @@ public interface BillingPaymentEntryRepository extends JpaRepository<BillingPaym
      * occurrence columns are null while no occurrence exists yet (plan not approved, or still to be generated). Read-only;
      * used to show a milestone's billing state, never to decide anything.
      *
-     * Same business rule as the claim queries: an EXPIRED configuration does not reserve a milestone
-     * ({@link #findActiveAssignmentsInOtherConfigurations} excludes it), so its rows are listed only when billing has
+     * Same business rule as the claim queries: an EXPIRED or REJECTED configuration does not reserve a milestone
+     * ({@link #findActiveAssignmentsInOtherConfigurations} excludes both), so its rows are listed only when billing has
      * started - the occurrence is flagged invoiced or is in {@code inBillingStatuses} - exactly the condition of
-     * {@link #findBilledAssignments}. A milestone an expired configuration has billed therefore stays unavailable, and one it
+     * {@link #findBilledAssignments}. A milestone such a configuration has billed therefore stays unavailable, and one it
      * merely reserved is available again.
      */
     @Query("select new com.AccountReceivableManagement.repo.projectbilling_config.MilestoneAssignmentRow("
@@ -141,8 +161,7 @@ public interface BillingPaymentEntryRepository extends JpaRepository<BillingPaym
             + "from BillingPaymentEntry e join e.milestonePlan p join p.billingConfiguration c "
             + "left join BillingSchedule s on " + OCCURRENCE_OF_ENTRY + " "
             + "where e.pmsMilestoneId in :milestoneIds and e.isActive = true and p.isActive = true "
-            + "and (c.billingStatus <> com.AccountReceivableManagement.entity_enums.projectbilling_config.BillingConfigurationStatus.EXPIRED "
-            + "or " + BILLING_STARTED + ") "
+            + "and (" + CONFIGURATION_HOLDS_ITS_MILESTONES + " or " + BILLING_STARTED + ") "
             + "order by e.pmsMilestoneId asc")
     List<MilestoneAssignmentRow> findMilestoneAssignmentRows(
             @Param("milestoneIds") Collection<Long> milestoneIds,
