@@ -225,7 +225,11 @@ public class InvoiceDeliveryServiceImpl implements InvoiceDeliveryService {
             delivery.setResolvedBy(actor.label());
             delivery.setResolvedByUserId(actor.userId());
             delivery.setResolutionReason(why);
-            return invoiceDeliveryRepository.save(delivery);
+            InvoiceDelivery saved = invoiceDeliveryRepository.save(delivery);
+            if (outcome == InvoiceDeliveryStatus.SENT) {
+                markInvoiceSent(saved.getInvoiceId());
+            }
+            return saved;
         });
 
         log.warn("[InvoiceDeliveryResolved] delivery={} invoice={} outcome={} by={}", deliveryId,
@@ -260,6 +264,20 @@ public class InvoiceDeliveryServiceImpl implements InvoiceDeliveryService {
     }
 
     /**
+     * Moves a delivered invoice to SENT inside the caller's transaction - the one recording the delivery - so the
+     * invoice status and its delivery history change together. Only a READY_TO_SEND (or, for invoices finalized
+     * before documents existed, APPROVED) invoice moves; any other status is left as it is.
+     */
+    private void markInvoiceSent(UUID invoiceId) {
+        invoiceRepository.findById(invoiceId).ifPresent(invoice -> {
+            if (invoice.getStatus() == InvoiceStatus.READY_TO_SEND || invoice.getStatus() == InvoiceStatus.APPROVED) {
+                invoice.setStatus(InvoiceStatus.SENT);
+                invoiceRepository.save(invoice);
+            }
+        });
+    }
+
+    /**
      * Records the attempt's outcome in its own transaction. If that fails
      * after the email was handed to the server, the row stays PENDING - an
      * unknown outcome that blocks another send until it is resolved.
@@ -281,7 +299,11 @@ public class InvoiceDeliveryServiceImpl implements InvoiceDeliveryService {
                     delivery.setFailedAt(now);
                     delivery.setFailureReason(truncate(failureReason));
                 }
-                return invoiceDeliveryRepository.save(delivery);
+                InvoiceDelivery recorded = invoiceDeliveryRepository.save(delivery);
+                if (outcome == InvoiceDeliveryStatus.SENT || outcome == InvoiceDeliveryStatus.SIMULATED) {
+                    markInvoiceSent(recorded.getInvoiceId());
+                }
+                return recorded;
             });
         } catch (RuntimeException ex) {
             log.error("[InvoiceDeliveryOutcomeNotRecorded] delivery={} outcome={}: the outcome could not be "
@@ -382,6 +404,11 @@ public class InvoiceDeliveryServiceImpl implements InvoiceDeliveryService {
             Invoice invoice,
             String recipientEmail
     ) {
+
+        if (invoice.getStatus() == InvoiceStatus.SENT) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "This invoice has already been sent to the client; it is not sent again.");
+        }
 
         if (invoice.getStatus() == InvoiceStatus.APPROVED) {
             throw new GlobalExceptionHandler.ValidationException(

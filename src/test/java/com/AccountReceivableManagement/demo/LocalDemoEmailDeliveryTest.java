@@ -28,6 +28,12 @@ class LocalDemoEmailDeliveryTest {
         public String sendEmailWithAttachment(String to, String subject, String body, byte[] bytes, String name, String type) {
             return "<real@provider>";
         }
+
+        @Override
+        public String sendReply(String to, String subject, String body, String inReplyTo, String references,
+                                java.util.List<EmailAttachment> attachments) {
+            return "<real-reply@provider>";
+        }
     };
 
     private ApplicationContextRunner runner(String... profiles) {

@@ -35,7 +35,7 @@ public class OperationsReportRepository {
     private static final EnumSet<AutomaticBillingRunStatus> RUN_DONE =
             EnumSet.of(AutomaticBillingRunStatus.PENDING_APPROVAL, AutomaticBillingRunStatus.COMPLETED);
     private static final EnumSet<InvoiceStatus> APPROVED_STATUSES =
-            EnumSet.of(InvoiceStatus.APPROVED, InvoiceStatus.READY_TO_SEND);
+            EnumSet.of(InvoiceStatus.APPROVED, InvoiceStatus.READY_TO_SEND, InvoiceStatus.SENT);
 
     /** Same filter as BillingScheduleRepository.countDueOccurrencesWithoutAutomaticRun. */
     private static final String DUE_AUTOMATIC_OCCURRENCE_WITHOUT_RUN =
@@ -317,8 +317,9 @@ public class OperationsReportRepository {
 
     /** [invoiceId, invoiceNumber, status] */
     public void readyToSendWithoutDocument(Consumer<Object[]> sink) {
-        stream("SELECT i.invoiceId, i.invoiceNumber, i.status FROM Invoice i WHERE i.status = :ready AND NOT "
-                + DOCUMENT_EXISTS, Map.of("ready", InvoiceStatus.READY_TO_SEND), sink);
+        // A sent invoice must still have its official document, so SENT is checked as well.
+        stream("SELECT i.invoiceId, i.invoiceNumber, i.status FROM Invoice i WHERE i.status IN (:ready, :sent) AND NOT "
+                + DOCUMENT_EXISTS, Map.of("ready", InvoiceStatus.READY_TO_SEND, "sent", InvoiceStatus.SENT), sink);
     }
 
     /** [invoiceId, invoiceNumber, status] */

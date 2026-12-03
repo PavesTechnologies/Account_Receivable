@@ -31,6 +31,12 @@ public interface InvoiceRepository extends JpaRepository<Invoice, UUID> {
     Optional<Invoice>
     findByInvoiceNumber(String invoiceNumber);
 
+    /** Invoices named in an incoming email (fallback reply matching). */
+    List<Invoice> findByInvoiceNumberIn(java.util.Collection<String> invoiceNumbers);
+
+    /** Known-client check for incoming email: the address an invoice was issued to. */
+    boolean existsByEmailIgnoreCase(String email);
+
     /**
      * Backs {@code GET /api/v1/invoices} - most recently generated first.
      */

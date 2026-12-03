@@ -216,7 +216,8 @@ public class AutomaticBillingOrchestrator {
             run = automaticBillingRunService.completeStep(runId, claimToken,
                     AutomaticBillingStep.SUBMIT_FOR_APPROVAL, null, null);
 
-            if (status == InvoiceStatus.APPROVED || status == InvoiceStatus.READY_TO_SEND) {
+            if (status == InvoiceStatus.APPROVED || status == InvoiceStatus.READY_TO_SEND
+                    || status == InvoiceStatus.SENT) {
                 // Already approved manually before automation reached it - nothing left to do.
                 automaticBillingRunService.markCompleted(runId, claimToken);
                 return;

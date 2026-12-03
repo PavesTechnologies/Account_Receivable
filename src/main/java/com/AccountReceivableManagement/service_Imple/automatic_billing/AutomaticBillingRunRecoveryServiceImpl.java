@@ -45,7 +45,7 @@ public class AutomaticBillingRunRecoveryServiceImpl implements AutomaticBillingR
 
     /** Persisted invoice statuses that mean Finance has approved the invoice. */
     static final Set<InvoiceStatus> APPROVED_INVOICE_STATUSES =
-            EnumSet.of(InvoiceStatus.APPROVED, InvoiceStatus.READY_TO_SEND);
+            EnumSet.of(InvoiceStatus.APPROVED, InvoiceStatus.READY_TO_SEND, InvoiceStatus.SENT);
 
     private final AutomaticBillingRunRepository runRepository;
     private final AutomaticBillingRunEventRepository eventRepository;
