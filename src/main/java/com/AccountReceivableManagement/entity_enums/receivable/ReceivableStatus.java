@@ -1,12 +1,11 @@
 package com.AccountReceivableManagement.entity_enums.receivable;
 
 /**
- * Collection state of one {@code Receivable}. Every receivable starts as
- * {@code OUTSTANDING} when its invoice is dispatched; nothing assigns
- * {@code PARTIALLY_PAID} or {@code SETTLED} yet - the formal lifecycle
- * (incl. Paid/Closed and the overdue flag) belongs to a later story and may
- * reshape these values. Whether a receivable is outstanding is decided by
- * its balance, not by this status.
+ * Payment state of one {@code Receivable} - i.e. of its invoice, kept apart from the invoice's approval and delivery
+ * status. Starts OUTSTANDING when the invoice is dispatched (open: nothing posted). Payment Tracking recomputes it
+ * from the ACTIVE allocations of POSTED payments: PARTIALLY_PAID while a balance remains, SETTLED (paid) at zero,
+ * back to OUTSTANDING/PARTIALLY_PAID when an allocation is undone or its payment reversed. Whether a receivable is
+ * outstanding is still decided by its balance.
  */
 public enum ReceivableStatus {
     OUTSTANDING,

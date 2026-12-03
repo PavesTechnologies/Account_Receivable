@@ -24,12 +24,21 @@ public class BillingMilestonePlan {
     @Column(name = "milestone_plan_id")
     private UUID milestonePlanId;
 
+    /**
+     * No {@code unique = true}: a plan is deleted by deactivating it (see BillingMilestonePlanServiceImpl.delete), so a
+     * configuration keeps every plan it has ever had and only ONE of them may be active at a time. A plain unique
+     * constraint on this column - which is what {@code unique = true} made Hibernate create - counts the deactivated rows
+     * too and made creating a new plan after a delete fail with a duplicate-key error, while the screen, which reads the
+     * active plan, showed none. MySQL has no partial unique index, so the "one ACTIVE plan per configuration" rule is
+     * enforced in the database by a generated column over is_active (uk_bmp_active_billing_configuration, see migration
+     * V21__billing_milestone_plan_active_unique.sql) and in the application by
+     * existsByBillingConfigurationAndIsActiveTrue, which is what produces the readable message.
+     */
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(
             name = "billing_configuration_id",
             referencedColumnName = "billing_configuration_id",
-            nullable = false,
-            unique = true
+            nullable = false
     )
     private BillingConfiguration billingConfiguration;
 

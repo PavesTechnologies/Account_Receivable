@@ -12,9 +12,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Holds the Client CDC engine, which only exists while
- * {@code client-cdc.enabled=true} (see {@link ClientCdcConfig}) - so this bean
- * carries the same condition; without it, disabling Client CDC failed startup.
+ * Vestigial: the Client CDC engine's lifecycle now lives in
+ * {@code ClientCdcConfig.DebeziumEngineRunner} (a {@code SmartLifecycle} that can
+ * rebuild the engine on restart), which is why the Project side has no runner class
+ * at all. Everything below is commented out and this bean does nothing.
+ *
+ * <p>It must NOT inject {@code DebeziumEngine}: {@link ClientCdcConfig#debeziumEngine}
+ * is deliberately not a {@code @Bean}, so no such bean exists and requiring one failed
+ * startup outright whenever {@code client-cdc.enabled=true}. {@code LocalDemoBeanGatingTest}
+ * hid that by supplying a mock engine bean.</p>
  */
 @Slf4j
 @Component
@@ -22,15 +28,10 @@ import java.util.concurrent.TimeUnit;
 public class ClientCdcRunner {
 
     private final ClientCdcProperties clientCdcProperties;
-    private final DebeziumEngine<ChangeEvent<String, String>> debeziumEngine;
     private final ExecutorService executorService;
 
-    public ClientCdcRunner(
-            ClientCdcProperties clientCdcProperties,
-            DebeziumEngine<ChangeEvent<String, String>> debeziumEngine
-    ) {
+    public ClientCdcRunner(ClientCdcProperties clientCdcProperties) {
         this.clientCdcProperties = clientCdcProperties;
-        this.debeziumEngine = debeziumEngine;
         this.executorService = Executors.newSingleThreadExecutor(
                 runnable -> new Thread(runnable, "debezium-client-cdc-engine")
         );

@@ -93,6 +93,31 @@ class EmailServiceImplTest {
         verify(mailSender).send(mimeMessage);
     }
 
+    @Test
+    void sendMessage_keepsTheCallersMessageId_throughSaveChanges_andSetsCc() throws Exception {
+        org.mockito.ArgumentCaptor<MimeMessage> sent = org.mockito.ArgumentCaptor.forClass(MimeMessage.class);
+        doNothing().when(mailSender).send(sent.capture());
+        String id = emailService.newMessageId();
+
+        String returned = emailService.sendMessage(id, "ap@client.example", java.util.List.of("billing@client.example"),
+                "Payment follow-up - Invoice INV-1", "Dear Customer,\nPlease confirm.");
+
+        assertThat(id).startsWith("<").endsWith("@example.com>").contains(".follow-up");
+        assertThat(returned).isEqualTo(id);
+        MimeMessage message = sent.getValue();
+        message.saveChanges(); // as the mail sender does before transport - must not replace the id
+        assertThat(message.getMessageID()).isEqualTo(id);
+        assertThat(message.getHeader("Cc", ",")).isEqualTo("billing@client.example");
+        assertThat(message.getSubject()).isEqualTo("Payment follow-up - Invoice INV-1");
+    }
+
+    @Test
+    void sendMessage_mailSenderThrows_wrapsInEmailDeliveryException() {
+        doThrow(new MailSendException("SMTP authentication failed")).when(mailSender).send(any(MimeMessage.class));
+        assertThatThrownBy(() -> emailService.sendMessage(emailService.newMessageId(), "ap@client.example",
+                java.util.List.of(), "Subject", "Body")).isInstanceOf(EmailDeliveryException.class);
+    }
+
     // G-31: the failure log names the recipient domain only, never the address -
     // provider messages can list it (e.g. "Invalid Addresses").
     @Test

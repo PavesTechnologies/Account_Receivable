@@ -1,0 +1,140 @@
+package com.AccountReceivableManagement.repo.receivable_reporting;
+
+import com.AccountReceivableManagement.entity_enums.invoice_generation.InvoiceStatus;
+import com.AccountReceivableManagement.entity_enums.payment.PaymentAllocationStatus;
+import com.AccountReceivableManagement.entity_enums.payment.PaymentStatus;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import jakarta.persistence.TypedQuery;
+import org.springframework.stereotype.Repository;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * Read-only projections for the customer ledger and receivables aging. Nothing here writes. Every query returns
+ * scalar projections (no entity graphs, no per-row queries); allocation totals are aggregated in the database.
+ * <p>
+ * "As of" semantics use the business timestamps written once by Payment Tracking: an invoice is a receivable from
+ * its receivable's creation (dispatch); an allocation counts from {@code allocatedAt} until {@code unallocatedAt}
+ * (set when it is unallocated or its payment reversed). For the current date this is exactly the ACTIVE allocations
+ * of POSTED payments - the same rule as {@code PaymentAllocationRepository.sumPostedByReceivable}.
+ */
+@Repository
+public class ReceivableReportingRepository {
+
+    @PersistenceContext
+    private EntityManager em;
+
+    /**
+     * Receivables that existed at {@code endExclusive}, with optional filters applied in the database.
+     * {@code invoiceNumberLike} is a case-insensitive contains match.
+     */
+    public List<ReceivableRow> receivables(LocalDateTime endExclusive, UUID clientId, String currency,
+                                           String invoiceNumberLike, LocalDate invoiceFrom, LocalDate invoiceTo,
+                                           InvoiceStatus invoiceStatus, String search) {
+        StringBuilder jpql = new StringBuilder("select new ").append(ReceivableRow.class.getName())
+                .append("(r.receivableId, i.invoiceId, r.invoiceNumber, r.clientId, r.clientName, r.invoiceDate, ")
+                .append("r.dueDate, r.invoiceAmount, r.currencyCode, i.status, r.createdAt, i.gstinOrTaxId, i.email) ")
+                .append("from Receivable r join r.invoice i where r.createdAt < :end");
+        Map<String, Object> params = new HashMap<>();
+        params.put("end", endExclusive);
+        if (clientId != null) {
+            jpql.append(" and r.clientId = :clientId");
+            params.put("clientId", clientId);
+        }
+        if (currency != null) {
+            jpql.append(" and upper(r.currencyCode) = :currency");
+            params.put("currency", currency.toUpperCase());
+        }
+        if (invoiceNumberLike != null) {
+            jpql.append(" and upper(r.invoiceNumber) like :invoiceNumber");
+            params.put("invoiceNumber", "%" + invoiceNumberLike.toUpperCase() + "%");
+        }
+        if (invoiceFrom != null) {
+            jpql.append(" and r.invoiceDate >= :invoiceFrom");
+            params.put("invoiceFrom", invoiceFrom);
+        }
+        if (invoiceTo != null) {
+            jpql.append(" and r.invoiceDate <= :invoiceTo");
+            params.put("invoiceTo", invoiceTo);
+        }
+        if (invoiceStatus != null) {
+            jpql.append(" and i.status = :invoiceStatus");
+            params.put("invoiceStatus", invoiceStatus);
+        }
+        if (search != null) {
+            jpql.append(" and (upper(r.invoiceNumber) like :search or upper(r.clientName) like :search)");
+            params.put("search", "%" + search.toUpperCase() + "%");
+        }
+        TypedQuery<ReceivableRow> query = em.createQuery(jpql.toString(), ReceivableRow.class);
+        params.forEach(query::setParameter);
+        return query.getResultList();
+    }
+
+    /**
+     * Allocated amount per receivable as of {@code endExclusive}: allocations made before it and not undone before
+     * it. One grouped query.
+     */
+    public Map<UUID, BigDecimal> allocatedAsOf(LocalDateTime endExclusive, UUID clientId) {
+        String jpql = "select a.receivableId, sum(a.amount) from PaymentAllocation a, Receivable r "
+                + "where r.receivableId = a.receivableId and a.allocatedAt < :end "
+                + "and (a.unallocatedAt is null or a.unallocatedAt >= :end) "
+                + (clientId != null ? "and r.clientId = :clientId " : "")
+                + "group by a.receivableId";
+        TypedQuery<Object[]> query = em.createQuery(jpql, Object[].class).setParameter("end", endExclusive);
+        if (clientId != null) {
+            query.setParameter("clientId", clientId);
+        }
+        Map<UUID, BigDecimal> result = new HashMap<>();
+        for (Object[] row : query.getResultList()) {
+            result.put((UUID) row[0], (BigDecimal) row[1]);
+        }
+        return result;
+    }
+
+    /** Every allocation (any status) on the client's receivables, with its payment reference. */
+    public List<AllocationRow> allocationsOfClient(UUID clientId) {
+        return em.createQuery("select new " + AllocationRow.class.getName()
+                        + "(a.paymentAllocationId, a.paymentId, a.invoiceId, a.invoiceNumber, a.receivableId, a.amount, "
+                        + "a.status, a.allocatedAt, a.allocatedBy, a.unallocatedAt, a.unallocatedBy, a.unallocationReason, "
+                        + "a.paymentReversalId, p.transactionReference, p.currencyCode, p.approvedBy, p.status) "
+                        + "from PaymentAllocation a, Payment p, Receivable r "
+                        + "where p.paymentId = a.paymentId and r.receivableId = a.receivableId and r.clientId = :clientId",
+                AllocationRow.class).setParameter("clientId", clientId).getResultList();
+    }
+
+    /** Who approved each completed reversal (by reversal id). */
+    public Map<UUID, String> reversalApprovers(UUID clientId) {
+        Map<UUID, String> result = new HashMap<>();
+        em.createQuery("select v.paymentReversalId, v.decidedBy from PaymentReversal v, Payment p "
+                                + "where p.paymentId = v.paymentId and p.clientId = :clientId", Object[].class)
+                .setParameter("clientId", clientId).getResultList()
+                .forEach(row -> result.put((UUID) row[0], (String) row[1]));
+        return result;
+    }
+
+    /**
+     * Unapplied (on-account) cash of a client per currency: POSTED payments minus their ACTIVE allocations. Never part
+     * of any invoice balance.
+     */
+    public Map<String, BigDecimal> unappliedByCurrency(UUID clientId) {
+        Map<String, BigDecimal> result = new HashMap<>();
+        em.createQuery("select upper(p.currencyCode), sum(p.amount) from Payment p where p.clientId = :clientId "
+                                + "and p.status = :posted group by upper(p.currencyCode)", Object[].class)
+                .setParameter("clientId", clientId).setParameter("posted", PaymentStatus.POSTED).getResultList()
+                .forEach(row -> result.merge((String) row[0], (BigDecimal) row[1], BigDecimal::add));
+        em.createQuery("select upper(p.currencyCode), sum(a.amount) from PaymentAllocation a, Payment p "
+                                + "where p.paymentId = a.paymentId and p.clientId = :clientId and p.status = :posted "
+                                + "and a.status = :active group by upper(p.currencyCode)", Object[].class)
+                .setParameter("clientId", clientId).setParameter("posted", PaymentStatus.POSTED)
+                .setParameter("active", PaymentAllocationStatus.ACTIVE).getResultList()
+                .forEach(row -> result.merge((String) row[0], ((BigDecimal) row[1]).negate(), BigDecimal::add));
+        return result;
+    }
+}

@@ -15,6 +15,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.time.LocalDate;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -112,7 +113,10 @@ public class ProjectMilestoneServiceImpl implements ProjectMilestoneService {
 
     private static ProjectMilestoneResponseDto toDto(ProjectMilestoneReference m, List<MilestoneAssignmentRow> assignments) {
         MilestoneBillingState state = billingState(assignments);
-        String pmsReason = BillingMilestonePlanServiceImpl.ineligibilityReason(m);
+        // Selection rule, not the billing-time rule: a milestone PMS has not marked READY_FOR_BILLING yet can still be
+        // put into a plan (its occurrence waits until PMS is ready), so only "not billable in PMS" makes it unpickable.
+        // The screen shows how far off it is from billingReadiness / milestoneTaxReadiness below.
+        String pmsReason = BillingMilestonePlanServiceImpl.notBillableReason(m);
         String reason = switch (state) {
             case AVAILABLE -> pmsReason == null ? null : "Milestone " + pmsReason + ".";
             case RESERVED -> "Milestone is already part of a billing plan.";
@@ -143,6 +147,9 @@ public class ProjectMilestoneServiceImpl implements ProjectMilestoneService {
                 .billingConfigurationId(holder == null ? null : holder.billingConfigurationId())
                 .eligibleForBilling(reason == null)
                 .ineligibilityReason(reason)
+                // Derived here too, from the same helper the tax transition gates on, so the screen and the server
+                // never disagree about why a completed milestone has not been handed to tax calculation yet.
+                .milestoneTaxReadiness(BillingOccurrenceTransactionServiceImpl.taxReadiness(m, LocalDate.now()))
                 .build();
     }
 }

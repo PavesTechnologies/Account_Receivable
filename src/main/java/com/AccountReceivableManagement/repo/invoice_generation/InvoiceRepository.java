@@ -21,12 +21,21 @@ public interface InvoiceRepository extends JpaRepository<Invoice, UUID> {
 
     boolean existsByBillingSnapshotId(UUID billingSnapshotId);
 
+    /** Invoices of the given Billing Snapshots (at most one each, uk_invoice_billing_snapshot). */
+    java.util.List<Invoice> findAllByBillingSnapshotIdIn(java.util.Collection<UUID> billingSnapshotIds);
+
     Optional<Invoice> findByBillingScheduleId(UUID billingScheduleId);
 
     boolean existsByBillingScheduleId(UUID billingScheduleId);
 
     Optional<Invoice>
     findByInvoiceNumber(String invoiceNumber);
+
+    /** Invoices named in an incoming email (fallback reply matching). */
+    List<Invoice> findByInvoiceNumberIn(java.util.Collection<String> invoiceNumbers);
+
+    /** Known-client check for incoming email: the address an invoice was issued to. */
+    boolean existsByEmailIgnoreCase(String email);
 
     /**
      * Backs {@code GET /api/v1/invoices} - most recently generated first.

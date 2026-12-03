@@ -94,4 +94,55 @@ public class BillingSnapshotController {
                 return ResponseEntity.ok(billingSnapshotService.getByBillingConfiguration(billingConfigurationId));
         }
 
+        /**
+         * Cancels an un-invoiced Billing Snapshot and releases the source records it
+         * claimed, so a later snapshot - typically one under a replacement Billing
+         * Configuration - can acquire them again.
+         *
+         * <p>Cancellation is refused outright if an invoice was already generated from
+         * the snapshot, and is idempotent for one already cancelled.</p>
+         */
+        @ExecutiveOnly
+        @PatchMapping("/{billingSnapshotId}/cancel")
+        public ResponseEntity<ApiResponse<Void>> cancelBillingSnapshot(
+                        @PathVariable java.util.UUID billingSnapshotId) {
+
+                return ResponseEntity.ok(billingSnapshotService.cancelBillingSnapshot(billingSnapshotId));
+        }
+
+        /**
+         * Read-only: what re-reading the source systems would change on a Billing Snapshot that has not been
+         * taxed yet - lines added, removed and re-priced, with the resulting subtotal and total. Writes
+         * nothing and claims nothing; the returned {@code confirmationToken} is what the confirm call below
+         * requires.
+         *
+         * <p>A snapshot that is past {@code READY_FOR_TAX} or already invoiced is reported as
+         * {@code refreshAllowed=false} with a reason (HTTP 200), not as an error.</p>
+         */
+        @ExecutiveOnly
+        @GetMapping("/{billingSnapshotId}/refresh-preview")
+        public ResponseEntity<ApiResponse<com.AccountReceivableManagement.dto.billing_data_acquisition.SnapshotRefreshPreviewDto>> previewSnapshotRefresh(
+                        @PathVariable java.util.UUID billingSnapshotId) {
+
+                return ResponseEntity.ok(billingSnapshotService.previewSnapshotRefresh(billingSnapshotId));
+        }
+
+        /**
+         * Applies a previewed refresh to a not-yet-taxed Billing Snapshot: its lines and totals are replaced
+         * in place, while its id, number, batch sequence, period and {@code READY_FOR_TAX} status stay as
+         * they are, so tax calculation and invoicing then run unchanged.
+         *
+         * <p>Requires the {@code confirmationToken} from the preview, and refuses the refresh
+         * ({@code success=false}, HTTP 200) if the source data moved since - nothing is changed then.</p>
+         */
+        @ExecutiveOnly
+        @PostMapping("/{billingSnapshotId}/refresh")
+        public ResponseEntity<ApiResponse<BillingSnapshotResponseDto>> confirmSnapshotRefresh(
+                        @PathVariable java.util.UUID billingSnapshotId,
+                        @Valid @RequestBody com.AccountReceivableManagement.dto.billing_data_acquisition.SnapshotRefreshConfirmRequestDto request) {
+
+                return ResponseEntity.ok(billingSnapshotService.confirmSnapshotRefresh(billingSnapshotId,
+                                request.getConfirmationToken()));
+        }
+
 }

@@ -59,6 +59,7 @@ public class BillingSnapshotMapper {
                 .destinationTaxJurisdictionCode(snapshot.getDestinationTaxJurisdictionCode())
                 .billingPeriodStart(snapshot.getBillingPeriodStart())
                 .billingPeriodEnd(snapshot.getBillingPeriodEnd())
+                .batchSequence(snapshot.getBatchSequence() != null ? snapshot.getBatchSequence() : 1)
                 .subtotal(snapshot.getSubtotal())
                 .expenseAmount(snapshot.getExpenseAmount())
                 .totalAmount(snapshot.getTotalAmount())
@@ -146,6 +147,7 @@ public class BillingSnapshotMapper {
     private TimesheetLineItemDto toTimesheetLineItemDto(BillingSnapshotItem item) {
         return TimesheetLineItemDto.builder()
                 .employee(item.getItemName())               // itemName = resourceName
+                .resourceId(item.getResourceId())
                 .sourceReferenceId(item.getSourceReferenceId())
                 .workDate(item.getWorkDate())
                 .hours(item.getQuantity())                  // quantity = hours

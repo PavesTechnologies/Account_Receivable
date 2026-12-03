@@ -44,13 +44,13 @@ class InvoiceApprovalControllerDocumentTest {
 
     @Test
     void approve_approvesThenFinalizes_andReportsReadyToSend() {
-        when(invoiceService.approveInvoice(invoiceId)).thenReturn(invoice(InvoiceStatus.APPROVED));
+        when(invoiceService.approveInvoice(invoiceId, null)).thenReturn(invoice(InvoiceStatus.APPROVED));
         when(invoiceService.finalizeInvoiceDocument(invoiceId)).thenReturn(invoice(InvoiceStatus.READY_TO_SEND));
 
-        ApiResponse<InvoiceResponseDto> body = controller.approve(invoiceId).getBody();
+        ApiResponse<InvoiceResponseDto> body = controller.approve(invoiceId, null).getBody();
 
         InOrder order = inOrder(invoiceService);
-        order.verify(invoiceService).approveInvoice(invoiceId);
+        order.verify(invoiceService).approveInvoice(invoiceId, null);
         order.verify(invoiceService).finalizeInvoiceDocument(invoiceId);
         assertThat(body.isSuccess()).isTrue();
         assertThat(body.getData().getStatus()).isEqualTo(InvoiceStatus.READY_TO_SEND);
@@ -60,11 +60,11 @@ class InvoiceApprovalControllerDocumentTest {
 
     @Test
     void approve_documentValidationFailure_keepsTheApproval_andSaysWhatIsMissing() {
-        when(invoiceService.approveInvoice(invoiceId)).thenReturn(invoice(InvoiceStatus.APPROVED));
+        when(invoiceService.approveInvoice(invoiceId, null)).thenReturn(invoice(InvoiceStatus.APPROVED));
         when(invoiceService.finalizeInvoiceDocument(invoiceId)).thenThrow(new GlobalExceptionHandler.ValidationException(
                 "The invoice document cannot be generated because the invoice has no currency."));
 
-        ApiResponse<InvoiceResponseDto> body = controller.approve(invoiceId).getBody();
+        ApiResponse<InvoiceResponseDto> body = controller.approve(invoiceId, null).getBody();
 
         assertThat(body.isSuccess()).isTrue();
         assertThat(body.getData().getStatus()).isEqualTo(InvoiceStatus.APPROVED);
@@ -75,11 +75,11 @@ class InvoiceApprovalControllerDocumentTest {
 
     @Test
     void approve_renderingFailure_keepsTheApproval_withoutExposingInternals() {
-        when(invoiceService.approveInvoice(invoiceId)).thenReturn(invoice(InvoiceStatus.APPROVED));
+        when(invoiceService.approveInvoice(invoiceId, null)).thenReturn(invoice(InvoiceStatus.APPROVED));
         when(invoiceService.finalizeInvoiceDocument(invoiceId))
                 .thenThrow(new PdfGenerationException("com.lowagie internal font error", null));
 
-        ApiResponse<InvoiceResponseDto> body = controller.approve(invoiceId).getBody();
+        ApiResponse<InvoiceResponseDto> body = controller.approve(invoiceId, null).getBody();
 
         assertThat(body.getData().getStatus()).isEqualTo(InvoiceStatus.APPROVED);
         assertThat(body.getMessage()).doesNotContain("lowagie").contains("could not be generated");
@@ -87,10 +87,10 @@ class InvoiceApprovalControllerDocumentTest {
 
     @Test
     void approve_rejectedApproval_neverFinalizes() {
-        when(invoiceService.approveInvoice(invoiceId)).thenThrow(new GlobalExceptionHandler.ValidationException(
+        when(invoiceService.approveInvoice(invoiceId, null)).thenThrow(new GlobalExceptionHandler.ValidationException(
                 "Only invoices pending approval can be approved."));
 
-        assertThatThrownBy(() -> controller.approve(invoiceId))
+        assertThatThrownBy(() -> controller.approve(invoiceId, null))
                 .hasMessage("Only invoices pending approval can be approved.");
         org.mockito.Mockito.verify(invoiceService, org.mockito.Mockito.never()).finalizeInvoiceDocument(invoiceId);
     }

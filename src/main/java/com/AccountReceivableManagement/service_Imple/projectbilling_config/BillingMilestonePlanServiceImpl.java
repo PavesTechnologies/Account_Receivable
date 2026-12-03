@@ -76,6 +76,13 @@ public class BillingMilestonePlanServiceImpl implements BillingMilestonePlanServ
     /** PMS MilestoneBillingReadiness value that marks a milestone as billable now. */
     static final String READY_FOR_BILLING = "READY_FOR_BILLING";
 
+    /**
+     * PMS MilestoneBillingReadiness value that marks a milestone as never billable - the readiness counterpart of
+     * {@code billable = false}, and NOT the same as NOT_READY. PMS expresses "this will never be billed" through either
+     * of the two, so both have to block selection; only NOT_READY (and an unknown/missing value) mean "not yet".
+     */
+    static final String NOT_BILLABLE = "NOT_BILLABLE";
+
     private static final BigDecimal HUNDRED = new BigDecimal("100");
 
     @Override
@@ -776,12 +783,18 @@ public class BillingMilestonePlanServiceImpl implements BillingMilestonePlanServ
                 throw new GlobalExceptionHandler.ValidationException(
                         "PMS milestone " + describe(milestone) + " belongs to a different project and cannot be used in this project billing plan.");
             }
-            String reason = frozen ? null : ineligibilityReason(milestone);
+            String reason = frozen ? null : notBillableReason(milestone);
             if (reason != null) {
                 throw new GlobalExceptionHandler.ValidationException(
-                        "PMS milestone " + describe(milestone) + " " + reason + " and cannot be billed yet.");
+                        "PMS milestone " + describe(milestone) + " " + reason + " and cannot be billed.");
             }
         }
+
+        // NO readiness requirement here, not even "at least one ready": saving a plan must work on a project where PMS
+        // has not marked anything ready yet, which is the normal state when the contract is first laid out. The plan is
+        // then completed and corrected freely while it is a DRAFT. The "at least one milestone that can start billing"
+        // rule belongs to APPROVAL (revalidateMilestoneClaims), the point from which the configuration is supposed to
+        // produce billing.
 
         List<Long> candidateIds = milestoneIds.stream().filter(id -> !frozenMilestoneIds.contains(id)).toList();
         if (!candidateIds.isEmpty()) {
@@ -831,21 +844,25 @@ public class BillingMilestonePlanServiceImpl implements BillingMilestonePlanServ
         Set<Long> frozenIds = lockOccurrencesAndFindFrozenEntries(plan).keySet();
         List<ProjectMilestoneReference> locked = projectMilestoneReferenceRepository.findAllByIdForUpdate(milestoneIds);
 
-        // Entries already in billing are untouched by what PMS does now; every other entry has to still be selectable, so
-        // a milestone PMS has since deleted or taken out of READY_FOR_BILLING blocks submission/approval of the plan until
-        // it is removed (or PMS makes it ready again). The check stays silent about milestones the lock read did not return.
+        // Entries already in billing are untouched by what PMS does now; every other entry has to still be SELECTABLE -
+        // not deleted in PMS and still billable there. PMS READINESS IS NOT CHECKED HERE AT ALL, not even "at least one
+        // milestone is ready": approval is Finance signing off the agreed billing terms, and whether PMS has reached a
+        // milestone yet is not part of those terms. A configuration is normally approved before any milestone is
+        // delivered - that is the normal order of a contract - and each occurrence then waits at SCHEDULED until its own
+        // milestone is ready (BillingOccurrenceTransactionServiceImpl), so an approval of an all-NOT_READY plan bills
+        // nothing early; it just lets billing start by itself when PMS says so. The loop stays silent about milestones
+        // the lock read did not return.
         for (ProjectMilestoneReference milestone : locked) {
             if (frozenIds.contains(milestone.getPmsMilestoneId())) {
                 continue;
             }
             String reason = Boolean.TRUE.equals(milestone.getSourceDeleted())
                     ? "has been deleted in PMS"
-                    : ineligibilityReason(milestone);
+                    : notBillableReason(milestone);
             if (reason != null) {
                 throw new GlobalExceptionHandler.ValidationException(
                         "PMS milestone " + describe(milestone) + " " + reason + " and can no longer be billed. Remove it from "
-                                + "the Milestone Plan (or wait until PMS marks it ready for billing again) before this "
-                                + "configuration is submitted or approved.");
+                                + "the Milestone Plan before this configuration is submitted or approved.");
             }
         }
 
@@ -877,12 +894,35 @@ public class BillingMilestonePlanServiceImpl implements BillingMilestonePlanServ
     }
 
     /**
-     * Why a (not deleted) milestone cannot be newly billed, phrased to follow "PMS milestone X ...", or null when it can.
-     * Package-visible: the milestone listing reports the same verdict, so the screen and the server never disagree.
+     * Why a (not deleted) milestone can never be put into a billing plan, phrased to follow "PMS milestone X ...", or null.
+     * PMS says the milestone is not billable at all - unlike "not ready yet", that verdict does not change by waiting, so
+     * this is the only PMS state that stops a milestone being SELECTED. Package-visible: the milestone listing reports the
+     * same verdict, so the screen and the server never disagree about what can be picked.
      */
-    static String ineligibilityReason(ProjectMilestoneReference milestone) {
+    static String notBillableReason(ProjectMilestoneReference milestone) {
         if (!Boolean.TRUE.equals(milestone.getBillable())) {
             return "is not billable in PMS";
+        }
+        // The readiness counterpart of the flag above. NOT_BILLABLE is a verdict, not a stage: unlike NOT_READY it never
+        // turns into READY_FOR_BILLING by waiting, so such a milestone must not be planned even though the flag says
+        // billable (PMS can disagree with itself, and the stricter of the two wins).
+        if (NOT_BILLABLE.equals(milestone.getBillingReadiness())) {
+            return "is marked not billable in PMS (billing readiness: NOT_BILLABLE)";
+        }
+        return null;
+    }
+
+    /**
+     * Why a (not deleted) milestone cannot be billed RIGHT NOW, phrased to follow "PMS milestone X ...", or null when it
+     * can. This is the gate the scheduler applies to one occurrence before billing starts for it
+     * ({@code BillingOccurrenceTransactionServiceImpl.milestoneHoldReason}), NOT the gate on putting a milestone into a
+     * plan: a plan may hold milestones PMS has not marked ready yet, and each occurrence simply waits here until its own
+     * milestone is ready. See {@link #notBillableReason} for the selection rule.
+     */
+    static String ineligibilityReason(ProjectMilestoneReference milestone) {
+        String notBillable = notBillableReason(milestone);
+        if (notBillable != null) {
+            return notBillable;
         }
         if (!READY_FOR_BILLING.equals(milestone.getBillingReadiness())) {
             return "is not ready for billing in PMS (billing readiness: "

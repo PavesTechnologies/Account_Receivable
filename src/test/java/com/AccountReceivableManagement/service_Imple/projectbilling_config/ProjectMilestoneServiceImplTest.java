@@ -75,13 +75,17 @@ class ProjectMilestoneServiceImplTest {
         assertThat(dto.getBillingConfigurationId()).isNull();
     }
 
+    // A plan may be built ahead of PMS: a milestone that is merely NOT_READY is selectable, and its occurrence waits at
+    // SCHEDULED until PMS marks it ready. Only "not billable in PMS" - a verdict that never changes by waiting - makes a
+    // milestone unpickable. The screen tells the two apart from billingReadiness, not from eligibleForBilling.
     @Test
-    void aMilestoneThatIsNotReadyOrNotBillableIsNotEligibleButStaysListedSoItCanBecomeEligibleLater() {
+    void aNotYetReadyMilestoneIsSelectableSoTheWholeContractCanBePlannedUpFront() {
         List<ProjectMilestoneResponseDto> result = listWith(List.of(
                 milestone(5, "NOT_READY", true, false), milestone(6, "NOT_BILLABLE", false, false)), List.of());
 
-        assertThat(result).extracting(ProjectMilestoneResponseDto::getEligibleForBilling).containsExactly(false, false);
-        assertThat(result.get(0).getIneligibilityReason()).contains("not ready for billing");
+        assertThat(result).extracting(ProjectMilestoneResponseDto::getEligibleForBilling).containsExactly(true, false);
+        assertThat(result.get(0).getIneligibilityReason()).isNull();
+        assertThat(result.get(0).getBillingReadiness()).isEqualTo("NOT_READY");
         assertThat(result.get(1).getIneligibilityReason()).contains("not billable");
         assertThat(result).extracting(ProjectMilestoneResponseDto::getBillingState).containsOnly(MilestoneBillingState.AVAILABLE);
     }

@@ -9,4 +9,8 @@ import java.util.UUID;
 
 public interface ClientRepository extends JpaRepository<Client, UUID> {
 
-    List<Client> findByStatusOrderByClientNameAsc(RecordStatus status);}
+    List<Client> findByStatusOrderByClientNameAsc(RecordStatus status);
+
+    /** Known-client check for incoming email. */
+    boolean existsByEmailIgnoreCase(String email);
+}

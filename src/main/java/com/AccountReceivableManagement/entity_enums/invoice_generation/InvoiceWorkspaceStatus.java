@@ -13,7 +13,9 @@ public enum InvoiceWorkspaceStatus {
     APPROVED,
     REJECTED,
     /** Approved and its document finalized - not yet sent; delivery state lives on InvoiceDelivery. */
-    READY_TO_SEND;
+    READY_TO_SEND,
+    /** Delivered to the client. */
+    SENT;
 
     /**
      * The workspace status of an existing invoice. Exhaustive over
@@ -30,6 +32,7 @@ public enum InvoiceWorkspaceStatus {
             case APPROVED -> APPROVED;
             case REJECTED -> REJECTED;
             case READY_TO_SEND -> READY_TO_SEND;
+            case SENT -> SENT;
         };
     }
 }
