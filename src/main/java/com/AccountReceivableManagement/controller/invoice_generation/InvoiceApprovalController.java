@@ -78,15 +78,23 @@ public class InvoiceApprovalController {
      * document can be generated again with {@code POST /{invoiceId}/document}.
      * Nothing is sent to the client.
      */
+    /** Approval without a comment - kept for existing Java callers; the HTTP endpoint is the method below. */
+    public ResponseEntity<ApiResponse<InvoiceResponseDto>> approve(UUID invoiceId) {
+        return approve(invoiceId, null);
+    }
+
     @ManagerOnly
     @PostMapping("/{invoiceId}/approve")
     public ResponseEntity<
             ApiResponse<InvoiceResponseDto>
             > approve(
-            @PathVariable UUID invoiceId
+            @PathVariable UUID invoiceId,
+            @RequestBody(required = false)
+            com.AccountReceivableManagement.dto.invoice_generation.InvoiceApprovalRequestDto request
     ) {
 
-        InvoiceResponseDto approved = invoiceService.approveInvoice(invoiceId);
+        InvoiceResponseDto approved = invoiceService.approveInvoice(
+                invoiceId, request != null ? request.getComment() : null);
 
         InvoiceResponseDto result;
         String message;

@@ -2166,6 +2166,34 @@ class InvoiceServiceImplTest {
         assertThat(history.getActionBy()).isEqualTo("approver@example.com");
     }
 
+    @Test
+    void approveInvoice_withComment_recordsTrimmedCommentOnApprovedHistory() {
+        UUID invoiceId = UUID.randomUUID();
+        Invoice invoice = persistedInvoice("INV-1", "BS-1", snapshotId, "Account Management", "Website Redesign");
+        invoice.setInvoiceId(invoiceId);
+        invoice.setStatus(InvoiceStatus.PENDING_APPROVAL);
+        when(invoiceRepository.findById(invoiceId)).thenReturn(Optional.of(invoice));
+        when(invoiceRepository.save(any(Invoice.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        invoiceService.approveInvoice(invoiceId, "  Checked against the signed SOW.  ");
+
+        ArgumentCaptor<InvoiceApprovalHistory> history = ArgumentCaptor.forClass(InvoiceApprovalHistory.class);
+        verify(invoiceApprovalHistoryRepository).save(history.capture());
+        assertThat(history.getValue().getAction()).isEqualTo(InvoiceApprovalAction.APPROVED);
+        assertThat(history.getValue().getComment()).isEqualTo("Checked against the signed SOW.");
+    }
+
+    @Test
+    void approveInvoice_commentLongerThanHistoryColumn_isRejectedBeforeAnyChange() {
+        UUID invoiceId = UUID.randomUUID();
+
+        assertThatThrownBy(() -> invoiceService.approveInvoice(invoiceId, "x".repeat(501)))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("500");
+        verifyNoInteractions(invoiceRepository);
+        verifyNoInteractions(invoiceApprovalHistoryRepository);
+    }
+
     // APPROVE CASE 2 — Invoice not found.
     @Test
     void approveInvoice_invoiceNotFound_throwsResourceNotFoundException() {
@@ -2525,6 +2553,89 @@ class InvoiceServiceImplTest {
     // =====================================================================
     // Invoice Correction — Phase 2B: refresh-after-correction
     // =====================================================================
+
+    // Occurrence-based (Fixed Price / Milestone / Recurring) invoices have no billing snapshot: refresh must use the
+    // billing occurrence and its tax calculation instead of failing on a null snapshot id.
+    @Test
+    void refreshAfterCorrection_rejectedScheduleInvoice_refreshesFromOccurrenceAndRecordsCorrectedHistory() {
+        BillingSchedule schedule = taxCalculatedSchedule();
+        schedule.setIsInvoiced(true);
+        schedule.setPeriodStatus(BillingPeriodStatus.INVOICED);
+        TaxCalculation taxCalculation = completedScheduleTaxCalculation(schedule.getBillingScheduleId());
+
+        UUID invoiceId = UUID.randomUUID();
+        Invoice invoice = persistedInvoice("INV-20260801100000-ABC123", null, null,
+                "Account Management", "Website Redesign");
+        invoice.setInvoiceId(invoiceId);
+        invoice.setBillingSnapshotId(null);
+        invoice.setBillingScheduleId(schedule.getBillingScheduleId());
+        invoice.setStatus(InvoiceStatus.REJECTED);
+        invoice.getItems().add(InvoiceItem.builder().invoice(invoice).itemType(BillingItemType.FIXED_PRICE)
+                .itemName("Stale Line Item").amount(new BigDecimal("999.00")).build());
+
+        when(invoiceRepository.findById(invoiceId)).thenReturn(Optional.of(invoice));
+        when(billingScheduleRepository.findByIdForUpdate(schedule.getBillingScheduleId()))
+                .thenReturn(Optional.of(schedule));
+        when(taxCalculationRepository.findByBillingScheduleId(schedule.getBillingScheduleId()))
+                .thenReturn(Optional.of(taxCalculation));
+        when(billingConfigurationService.getBillingConfiguration(any()))
+                .thenReturn(BillingConfigurationResponseDto.builder()
+                        .clientId(clientId).clientName("Account Management")
+                        .projectId(23L).projectName("Website Redesign")
+                        .currencyCode("USD").paymentTermId(paymentTermId).paymentTermCode("NET_30")
+                        .build());
+        when(paymentTermsMasterRepository.findById(paymentTermId)).thenReturn(Optional.of(paymentTerms()));
+        when(invoiceRepository.save(any(Invoice.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        InvoiceResponseDto response = invoiceService.refreshAfterCorrection(invoiceId);
+
+        assertThat(response.getStatus()).isEqualTo(InvoiceStatus.REJECTED);
+        assertThat(response.getInvoiceNumber()).isEqualTo("INV-20260801100000-ABC123");
+        assertThat(response.getBillingSnapshotId()).isNull();
+        assertThat(response.getSubtotal()).isEqualByComparingTo("2500.00");
+        assertThat(response.getTotalTaxAmount()).isEqualByComparingTo("450.00");
+        assertThat(response.getGrandTotal()).isEqualByComparingTo("2950.00");
+        assertThat(response.getItems()).singleElement().satisfies(item -> {
+            assertThat(item.getAmount()).isEqualByComparingTo("2500.00");
+            assertThat(item.getSourceReferenceId()).isEqualTo(schedule.getBillingScheduleId().toString());
+        });
+        assertThat(response.getTaxComponents()).hasSize(2);
+        assertThat(response.getDueDate()).isEqualTo(response.getInvoiceDate().plusDays(30));
+        // The occurrence stays invoiced to this invoice; no snapshot is touched, no tax recalculated.
+        assertThat(schedule.getIsInvoiced()).isTrue();
+        verify(billingSnapshotRepository, never()).findById(any());
+        verify(taxCalculationRepository, never()).save(any());
+
+        ArgumentCaptor<InvoiceApprovalHistory> history = ArgumentCaptor.forClass(InvoiceApprovalHistory.class);
+        verify(invoiceApprovalHistoryRepository).save(history.capture());
+        assertThat(history.getValue().getAction()).isEqualTo(InvoiceApprovalAction.CORRECTED);
+    }
+
+    @Test
+    void refreshAfterCorrection_scheduleInvoiceWhoseOccurrenceAmountChanged_isRefusedWithReason() {
+        BillingSchedule schedule = taxCalculatedSchedule();
+        schedule.setBillingAmount(new BigDecimal("3000.00")); // taxed amount is 2500.00
+        TaxCalculation taxCalculation = completedScheduleTaxCalculation(schedule.getBillingScheduleId());
+
+        UUID invoiceId = UUID.randomUUID();
+        Invoice invoice = persistedInvoice("INV-X", null, null, "Account Management", "Website Redesign");
+        invoice.setInvoiceId(invoiceId);
+        invoice.setBillingSnapshotId(null);
+        invoice.setBillingScheduleId(schedule.getBillingScheduleId());
+        invoice.setStatus(InvoiceStatus.REJECTED);
+
+        when(invoiceRepository.findById(invoiceId)).thenReturn(Optional.of(invoice));
+        when(billingScheduleRepository.findByIdForUpdate(schedule.getBillingScheduleId()))
+                .thenReturn(Optional.of(schedule));
+        when(taxCalculationRepository.findByBillingScheduleId(schedule.getBillingScheduleId()))
+                .thenReturn(Optional.of(taxCalculation));
+
+        assertThatThrownBy(() -> invoiceService.refreshAfterCorrection(invoiceId))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("no longer equals the taxable amount");
+        verify(invoiceRepository, never()).save(any());
+        verify(invoiceApprovalHistoryRepository, never()).save(any());
+    }
 
     // REFRESH CASE 1/8/9/10/11/12/13/15 — A REJECTED invoice refreshes successfully:
     // status stays REJECTED, invoiceId/invoiceNumber preserved, financial fields, line

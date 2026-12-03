@@ -22,6 +22,19 @@ public interface ReceivableRepository extends JpaRepository<Receivable, UUID> {
     Optional<Receivable> findByInvoiceId(@Param("invoiceId") UUID invoiceId);
 
     /**
+     * Row locks on the receivables of these invoices, always taken in receivable-id order so two concurrent
+     * allocations cannot deadlock - and cannot both consume the same outstanding balance.
+     */
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT r FROM Receivable r WHERE r.invoice.invoiceId IN :invoiceIds ORDER BY r.receivableId")
+    List<Receivable> lockByInvoiceIds(@Param("invoiceIds") java.util.Collection<UUID> invoiceIds);
+
+    /** Same lock, by receivable id (unallocation and reversal). */
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT r FROM Receivable r WHERE r.receivableId IN :ids ORDER BY r.receivableId")
+    List<Receivable> lockByIds(@Param("ids") java.util.Collection<UUID> ids);
+
+    /**
      * Backs {@code GET /api/v1/receivables/outstanding}. "Outstanding" is
      * decided by the balance alone ({@code outstandingBalance > 0}), never
      * by status, so a zero-balance receivable is excluded whatever its

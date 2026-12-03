@@ -36,7 +36,25 @@ public enum FinancialAction {
      * missing receivable, resolve an uncertain invoice delivery.
      */
     OPERATIONS_RECOVERY("perform operational recovery of billing runs, deliveries and receivables",
-            ArRoles.FINANCE_MANAGER);
+            ArRoles.FINANCE_MANAGER),
+
+    /** Approve a customer issue's resolution before it is sent to the client (maker-checker, like invoices). */
+    CUSTOMER_ISSUE_RESOLUTION_APPROVAL("approve customer issue resolutions", ArRoles.FINANCE_MANAGER),
+
+    /** Send an approved resolution response to a client - either finance role, as for invoice delivery. */
+    CUSTOMER_COMMUNICATION("send resolution responses to clients", ArRoles.FINANCE_MANAGER, ArRoles.FINANCE_EXECUTIVE),
+
+    /**
+     * Verify client payment confirmations against the bank, record payments, post and allocate them. Either finance
+     * role; whether a Finance Manager approval is also required is {@code ar.payments.approval-required}.
+     */
+    PAYMENT_RECORDING("verify, record, post and allocate payments", ArRoles.FINANCE_MANAGER, ArRoles.FINANCE_EXECUTIVE),
+
+    /** Approve or reject a payment (or its reversal) where approval is configured - maker-checker applies. */
+    PAYMENT_APPROVAL("approve or reject payments and payment reversals", ArRoles.FINANCE_MANAGER),
+
+    /** Reverse a posted payment (returned / recorded in error). */
+    PAYMENT_REVERSAL("reverse posted payments", ArRoles.FINANCE_MANAGER, ArRoles.FINANCE_EXECUTIVE);
 
     private final String description;
     private final List<String> defaultRoles;
@@ -65,6 +83,11 @@ public enum FinancialAction {
             case INVOICE_APPROVAL -> authorization.getInvoiceApprovalAuthorities();
             case INVOICE_DELIVERY -> authorization.getInvoiceDeliveryAuthorities();
             case OPERATIONS_RECOVERY -> authorization.getOperationsRecoveryAuthorities();
+            case CUSTOMER_ISSUE_RESOLUTION_APPROVAL -> authorization.getCustomerIssueResolutionApprovalAuthorities();
+            case CUSTOMER_COMMUNICATION -> authorization.getCustomerCommunicationAuthorities();
+            case PAYMENT_RECORDING -> authorization.getPaymentRecordingAuthorities();
+            case PAYMENT_APPROVAL -> authorization.getPaymentApprovalAuthorities();
+            case PAYMENT_REVERSAL -> authorization.getPaymentReversalAuthorities();
         };
     }
 }

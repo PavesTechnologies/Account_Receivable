@@ -217,9 +217,9 @@ class InvoiceDeliveryServiceImplTest {
         // Subject built from the invoice's own seller snapshot - no Company Profile lookup.
         assertThat(subject.getValue()).contains("Example Global Infotech Private Limited");
 
-        // Invoice status itself is never touched by delivery: READY_TO_SEND is not "sent".
-        assertThat(invoice.getStatus()).isEqualTo(InvoiceStatus.READY_TO_SEND);
-        verify(invoiceRepository, never()).save(any());
+        // The invoice moves to SENT together with its SENT delivery record.
+        assertThat(invoice.getStatus()).isEqualTo(InvoiceStatus.SENT);
+        verify(invoiceRepository).save(invoice);
 
         // A SENT outcome (recorded in its own transaction) creates the invoice's receivable.
         verify(receivableService).createReceivableFromInvoice(invoiceId);
@@ -370,7 +370,7 @@ class InvoiceDeliveryServiceImplTest {
 
     @Test
     void sendInvoice_emailServiceFails_marksDeliveryFailedNotSent() {
-        storedAndFinalized();
+        Invoice invoice = storedAndFinalized();
         when(emailService.sendEmailWithAttachment(
                 anyString(), anyString(), anyString(), any(byte[].class), anyString(), anyString()
         )).thenThrow(new EmailDeliveryException(
@@ -386,8 +386,10 @@ class InvoiceDeliveryServiceImplTest {
         assertThat(result.getFailedAt()).isNotNull();
         assertThat(result.getSentAt()).isNull();
 
-        // A FAILED delivery never creates a receivable.
+        // A FAILED delivery never creates a receivable, and the invoice stays sendable.
         verifyNoInteractions(receivableService);
+        assertThat(invoice.getStatus()).isEqualTo(InvoiceStatus.READY_TO_SEND);
+        verify(invoiceRepository, never()).save(any());
     }
 
     // G-19: an invoice is delivered once. A second ordinary send is refused before

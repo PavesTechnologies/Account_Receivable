@@ -32,6 +32,9 @@ public class InvoiceGenerationWorkspaceSummaryDto {
     /** Approved invoices whose document is finalized - not yet a statement of delivery. */
     private long readyToSendCount;
 
+    /** Invoices delivered to the client (status SENT). */
+    private long sentCount;
+
     /** Number of invoices created, i.e. snapshots already INVOICED. */
     private long invoicedCount;
 

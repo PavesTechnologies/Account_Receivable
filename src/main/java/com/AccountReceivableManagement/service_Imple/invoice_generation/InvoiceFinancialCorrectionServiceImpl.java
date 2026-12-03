@@ -85,6 +85,13 @@ public class InvoiceFinancialCorrectionServiceImpl implements InvoiceFinancialCo
         }
 
         UUID billingSnapshotId = invoice.getBillingSnapshotId();
+        if (billingSnapshotId == null) {
+            // Re-acquisition rebuilds a Time & Material billing snapshot from TMS; occurrence-based invoices
+            // (Fixed Price, Milestone Plan, Recurring) have none.
+            throw new GlobalExceptionHandler.ValidationException(
+                    "Financial re-acquisition applies only to Time & Material invoices. For a Fixed Price, "
+                            + "Milestone Plan or Recurring invoice, use refresh-after-correction.");
+        }
 
         /*
          * Re-fetches authoritative source data (TMS, for Time & Material)

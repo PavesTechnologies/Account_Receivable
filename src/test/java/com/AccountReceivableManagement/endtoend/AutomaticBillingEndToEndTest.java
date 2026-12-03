@@ -458,8 +458,9 @@ class AutomaticBillingEndToEndTest {
         assertThat(receivableRepository.findAll().stream()
                 .filter(r -> r.getInvoice().getInvoiceId().equals(first.getInvoiceId()))).hasSize(1);
         verify(emailService, times(1)).sendEmailWithAttachment(any(), any(), any(), any(), any(), any());
+        // Delivered: the invoice moved to SENT together with its delivery record.
         assertThat(invoiceRepository.findById(first.getInvoiceId()).orElseThrow().getStatus())
-                .isEqualTo(InvoiceStatus.READY_TO_SEND);
+                .isEqualTo(InvoiceStatus.SENT);
     }
 
     // ================================================================ Milestone Plan - installments
