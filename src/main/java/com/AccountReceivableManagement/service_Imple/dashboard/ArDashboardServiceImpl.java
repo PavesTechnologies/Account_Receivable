@@ -6,6 +6,10 @@ import com.AccountReceivableManagement.dto.dashboard.AgingBucketDto;
 import com.AccountReceivableManagement.dto.dashboard.ArDashboardSummaryDto;
 import com.AccountReceivableManagement.dto.dashboard.BillingModelSliceDto;
 import com.AccountReceivableManagement.dto.dashboard.CollectionsDto;
+import com.AccountReceivableManagement.dto.dashboard.CurrencyAmountDto;
+import com.AccountReceivableManagement.dto.receivable_reporting.ReceivableReportingDtos;
+import com.AccountReceivableManagement.global_exception_handler.GlobalExceptionHandler;
+import com.AccountReceivableManagement.service_Imple.receivable_reporting.ReceivableReportingService;
 import com.AccountReceivableManagement.dto.dashboard.DashboardInvoiceRowDto;
 import com.AccountReceivableManagement.dto.dashboard.DashboardInvoiceView;
 import com.AccountReceivableManagement.dto.dashboard.DashboardKpisDto;
@@ -56,16 +60,18 @@ import java.util.function.Function;
 import java.util.stream.Stream;
 
 /**
- * Builds the AR dashboard from aggregate queries. Figures that AR cannot
- * compute yet (anything needing payment data) are returned as null with
- * {@code collections.tracked = false}; money is always per currency.
+ * Builds the AR dashboard from aggregate queries; money is always per currency. The collections KPI comes from the
+ * receivables reporting calculation ({@link ReceivableReportingService#collectionPerformance}) for the dashboard
+ * period - one calculation for the report and the dashboard.
  */
 @Service
 @Transactional(readOnly = true)
 public class ArDashboardServiceImpl implements ArDashboardService {
 
-    static final String COLLECTIONS_NOT_TRACKED =
-            "No payment or receipt data is recorded in AR yet, so collected cash, collection rate and DSO cannot be calculated.";
+    /** collectionRate and dsoDays are per currency; with several currencies only byCurrency carries them. */
+    static final String COLLECTIONS_MULTI_CURRENCY =
+            "Several currencies in the period: collection rate and DSO are given per currency in byCurrency.";
+    static final String COLLECTIONS_UNAVAILABLE = "Collection figures cannot be calculated for this date: ";
     static final String UNSPECIFIED_BILLING_TYPE = "Unspecified";
 
     private static final Set<BillingPeriodStatus> SCHEDULE_AWAITING_TAX =
@@ -73,17 +79,50 @@ public class ArDashboardServiceImpl implements ArDashboardService {
 
     private final ArDashboardQueryRepository repository;
     private final ArDashboardProperties properties;
+    private final ReceivableReportingService reporting;
     private final Clock clock;
 
     @Autowired
-    public ArDashboardServiceImpl(ArDashboardQueryRepository repository, ArDashboardProperties properties) {
-        this(repository, properties, Clock.systemDefaultZone());
+    public ArDashboardServiceImpl(ArDashboardQueryRepository repository, ArDashboardProperties properties,
+                                  ReceivableReportingService reporting) {
+        this(repository, properties, reporting, Clock.systemDefaultZone());
     }
 
-    ArDashboardServiceImpl(ArDashboardQueryRepository repository, ArDashboardProperties properties, Clock clock) {
+    ArDashboardServiceImpl(ArDashboardQueryRepository repository, ArDashboardProperties properties,
+                           ReceivableReportingService reporting, Clock clock) {
         this.repository = repository;
         this.properties = properties;
+        this.reporting = reporting;
         this.clock = clock;
+    }
+
+    /**
+     * The collections KPI of the window [start, min(end, today)]. Ratios are copied to the single-value fields only
+     * when the period has one currency; a date the calculation cannot serve (e.g. a future asOf) is reported as not
+     * tracked, with the reason, instead of failing the whole dashboard.
+     */
+    private CollectionsDto collections(PeriodWindow window) {
+        LocalDate today = LocalDate.now(clock);
+        LocalDate end = window.end().isAfter(today) ? today : window.end();
+        ReceivableReportingDtos.CollectionPerformance performance;
+        try {
+            performance = reporting.collectionPerformance(window.start(), end, null, null);
+        } catch (GlobalExceptionHandler.ValidationException ex) {
+            return CollectionsDto.builder().tracked(false).reason(COLLECTIONS_UNAVAILABLE + ex.getMessage())
+                    .periodStart(window.start()).periodEnd(end).collected(List.of()).byCurrency(List.of()).build();
+        }
+        List<ReceivableReportingDtos.CurrencyCollectionPerformance> currencies = performance.currencies();
+        boolean single = currencies.size() == 1;
+        return CollectionsDto.builder()
+                .tracked(true)
+                .reason(currencies.size() > 1 ? COLLECTIONS_MULTI_CURRENCY : null)
+                .collected(currencies.stream().map(c -> new CurrencyAmountDto(c.currency(), c.cashCollected())).toList())
+                .collectionRate(single ? currencies.get(0).collectionRatePercent() : null)
+                .dsoDays(single ? currencies.get(0).dsoDays() : null)
+                .periodStart(performance.fromDate())
+                .periodEnd(performance.toDate())
+                .byCurrency(currencies)
+                .build();
     }
 
     // =====================================================================================================  summary
@@ -247,7 +286,7 @@ public class ArDashboardServiceImpl implements ArDashboardService {
                 .pendingApproval(pendingApproval.toMetric())
                 .invoicedInPeriod(sumRows(repository.sumInvoicedBetween(window.start(), window.end())).toMetric())
                 .invoicedPriorPeriod(sumRows(repository.sumInvoicedBetween(window.priorStart(), window.priorEnd())).toMetric())
-                .collections(CollectionsDto.builder().tracked(false).reason(COLLECTIONS_NOT_TRACKED).build())
+                .collections(collections(window))
                 .build();
 
         return ArDashboardSummaryDto.builder()
@@ -274,7 +313,9 @@ public class ArDashboardServiceImpl implements ArDashboardService {
                 .worklist(worklist)
                 .recentActivity(buildActivity())
                 .notes(List.of(
-                        COLLECTIONS_NOT_TRACKED,
+                        "Collections (cash collected, collection rate, DSO) come from posted payments and their "
+                                + "allocations in the selected period - definitions at GET "
+                                + "/api/v1/receivables/collections/performance.",
                         "Amounts are totalled per currency; nothing is converted between currencies.",
                         "Outstanding, overdue and aging cover invoices that have been sent to the client.",
                         "Setup approval wait time is measured from the configuration's last update (no submitted-at date is recorded)."))

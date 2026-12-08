@@ -386,6 +386,28 @@ public class PaymentPromiseService {
         return page(rows, page, size);
     }
 
+    /**
+     * The OPEN commitment of each of these invoices, with its derived status - the same rows {@link #list} returns,
+     * read in bulk (three queries whatever the number of invoices). Invoices without one are absent. Read only.
+     */
+    @Transactional(readOnly = true)
+    public Map<UUID, CollectionsDtos.PromiseRow> openCommitments(Collection<UUID> invoiceIds) {
+        if (invoiceIds == null || invoiceIds.isEmpty()) {
+            return Map.of();
+        }
+        List<PaymentPromise> promises = promiseRepository.findByActiveKeyIn(invoiceIds.stream().distinct().toList());
+        Map<UUID, List<PaymentPromiseInstallment>> installments = installmentsOf(promises);
+        Map<UUID, List<Posted>> posted = posted(promises.stream().map(PaymentPromise::getReceivableId).toList());
+        Map<UUID, CollectionsDtos.PromiseRow> rows = new HashMap<>();
+        for (PaymentPromise p : promises) {
+            if (p.getState() == PromiseState.OPEN) {
+                rows.put(p.getInvoiceId(), row(p, evaluate(p, installments.getOrDefault(p.getPaymentPromiseId(),
+                        List.of()), posted.getOrDefault(p.getReceivableId(), List.of()))));
+            }
+        }
+        return rows;
+    }
+
     @Transactional(readOnly = true)
     public CollectionsDtos.PromiseSummary summary(UUID customerId, Long assignedTo) {
         List<PaymentPromise> promises = promiseRepository.search(customerId, null, assignedTo, null);

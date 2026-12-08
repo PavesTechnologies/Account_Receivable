@@ -126,6 +126,18 @@ public final class PaymentDtos {
                                 List<ReversalView> reversals, List<EventView> history) {
     }
 
+    /** Unapplied cash of one currency over the whole query scope (every page). */
+    public record UnappliedCurrencyTotal(String currency, long paymentCount, BigDecimal unappliedAmount) {
+    }
+
+    /**
+     * Posted payments with unapplied cash, one page, and the totals per currency of every matching payment (never
+     * added across currencies).
+     */
+    public record UnappliedPayments(com.AccountReceivableManagement.dto.centralizeddto.PagedResponse<PaymentSummary> payments,
+                                    List<UnappliedCurrencyTotal> totalsByCurrency) {
+    }
+
     public record InvoiceBalance(UUID invoiceId, String invoiceNumber, UUID clientId, String clientName,
                                  String currencyCode, BigDecimal invoiceAmount, BigDecimal postedAllocatedAmount,
                                  BigDecimal outstandingBalance, InvoicePaymentStatus paymentStatus,

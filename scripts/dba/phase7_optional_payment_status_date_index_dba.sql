@@ -1,0 +1,29 @@
+-- =====================================================================
+-- Phase 7 (Receivables Reporting & Reconciliation) - OPTIONAL index
+-- DRAFT FOR DBA REVIEW. NOT a Flyway migration (kept outside
+-- db/migration on purpose) and NOT executed by the application.
+-- =====================================================================
+-- Why: GET /api/v1/receivables/collections/performance (cash collected)
+-- filters payment by status = 'POSTED' and a payment_date range, per
+-- client. Existing indexes on payment: idx_payment_client (client_id),
+-- idx_payment_status (status) - none covers payment_date.
+--
+-- Apply ONLY IF volume testing on MySQL shows the cash-collected query
+-- (or the dashboard collections KPI that calls it) is slow, e.g.:
+--   EXPLAIN SELECT UPPER(currency_code), SUM(amount), COUNT(*) FROM payment
+--    WHERE status = 'POSTED' AND payment_date BETWEEN '2026-01-01' AND '2026-12-31'
+--    GROUP BY UPPER(currency_code);
+-- reports a full scan of a large payment table.
+--
+-- Duplicate check done: no existing index starts with (status, payment_date).
+-- idx_payment_status becomes redundant once this exists (left in place;
+-- dropping it is a separate DBA decision).
+--
+-- If adopted as a migration: the next free version is V26 (V24, V25 are
+-- taken; note V20 and V21 currently have duplicate versions, which
+-- MigrationScriptsTest reports - resolve that first).
+--
+-- Rollback: DROP INDEX idx_payment_status_date ON payment;
+-- =====================================================================
+
+CREATE INDEX idx_payment_status_date ON payment (status, payment_date);

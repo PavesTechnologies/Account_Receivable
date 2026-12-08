@@ -98,6 +98,27 @@ public class ReceivableReportingRepository {
         return result;
     }
 
+    /**
+     * Latest customer payment date per receivable among the allocations in effect at {@code endExclusive} (the
+     * {@link #allocatedAsOf} rule). One grouped query.
+     */
+    public Map<UUID, LocalDate> lastPaymentDateAsOf(LocalDateTime endExclusive, UUID clientId) {
+        String jpql = "select a.receivableId, max(p.paymentDate) from PaymentAllocation a, Payment p, Receivable r "
+                + "where p.paymentId = a.paymentId and r.receivableId = a.receivableId and a.allocatedAt < :end "
+                + "and (a.unallocatedAt is null or a.unallocatedAt >= :end) "
+                + (clientId != null ? "and r.clientId = :clientId " : "")
+                + "group by a.receivableId";
+        TypedQuery<Object[]> query = em.createQuery(jpql, Object[].class).setParameter("end", endExclusive);
+        if (clientId != null) {
+            query.setParameter("clientId", clientId);
+        }
+        Map<UUID, LocalDate> result = new HashMap<>();
+        for (Object[] row : query.getResultList()) {
+            result.put((UUID) row[0], (LocalDate) row[1]);
+        }
+        return result;
+    }
+
     /** Every allocation (any status) on the client's receivables, with its payment reference. */
     public List<AllocationRow> allocationsOfClient(UUID clientId) {
         return em.createQuery("select new " + AllocationRow.class.getName()
@@ -117,6 +138,47 @@ public class ReceivableReportingRepository {
                 .setParameter("clientId", clientId).getResultList()
                 .forEach(row -> result.put((UUID) row[0], (String) row[1]));
         return result;
+    }
+
+    /**
+     * Cash collected: payments that are POSTED now (a later-reversed payment drops out) with a payment date in
+     * [from, to], per currency. Rows: [upper(currency), sum(amount), count].
+     */
+    public List<Object[]> postedPaymentsByCurrency(LocalDate from, LocalDate to, UUID clientId, String currency) {
+        String jpql = "select upper(p.currencyCode), sum(p.amount), count(p) from Payment p where p.status = :posted "
+                + "and p.paymentDate >= :from and p.paymentDate <= :to "
+                + (clientId != null ? "and p.clientId = :clientId " : "")
+                + (currency != null ? "and upper(p.currencyCode) = :currency " : "")
+                + "group by upper(p.currencyCode)";
+        TypedQuery<Object[]> query = em.createQuery(jpql, Object[].class).setParameter("posted", PaymentStatus.POSTED)
+                .setParameter("from", from).setParameter("to", to);
+        if (clientId != null) {
+            query.setParameter("clientId", clientId);
+        }
+        if (currency != null) {
+            query.setParameter("currency", currency.toUpperCase());
+        }
+        return query.getResultList();
+    }
+
+    /**
+     * The allocations in effect now (not undone) on the given receivables, with the customer's payment date, oldest
+     * allocation first - to find the payment whose allocation completed an invoice.
+     * Rows: [receivableId, amount, allocatedAt, paymentDate, paymentAllocationId].
+     */
+    public List<Object[]> currentAllocationsWithPaymentDate(java.util.Collection<UUID> receivableIds) {
+        List<Object[]> rows = new java.util.ArrayList<>();
+        List<UUID> ids = List.copyOf(receivableIds);
+        for (int from = 0; from < ids.size(); from += 500) {
+            rows.addAll(em.createQuery("select a.receivableId, a.amount, a.allocatedAt, p.paymentDate, "
+                            + "a.paymentAllocationId from PaymentAllocation a, Payment p where p.paymentId = a.paymentId "
+                            + "and a.receivableId in :ids and a.unallocatedAt is null and a.status = :active "
+                            + "and p.status = :posted order by a.allocatedAt, a.paymentAllocationId", Object[].class)
+                    .setParameter("ids", ids.subList(from, Math.min(from + 500, ids.size())))
+                    .setParameter("active", PaymentAllocationStatus.ACTIVE)
+                    .setParameter("posted", PaymentStatus.POSTED).getResultList());
+        }
+        return rows;
     }
 
     /**

@@ -25,6 +25,9 @@ public interface PaymentPromiseRepository extends JpaRepository<PaymentPromise, 
 
     Optional<PaymentPromise> findByIdempotencyKey(String idempotencyKey);
 
+    /** The OPEN schedules of these invoices (at most one each: uk_payment_promise_active). Read only, no lock. */
+    List<PaymentPromise> findByActiveKeyIn(java.util.Collection<UUID> invoiceIds);
+
     /** Database-side filters; derived status and date-range filters are applied by the service. */
     @Query("SELECT p FROM PaymentPromise p WHERE (:clientId IS NULL OR p.clientId = :clientId) "
             + "AND (:invoiceId IS NULL OR p.invoiceId = :invoiceId) "

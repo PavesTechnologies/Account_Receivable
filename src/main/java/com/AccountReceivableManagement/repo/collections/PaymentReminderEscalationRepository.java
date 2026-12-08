@@ -32,6 +32,12 @@ public interface PaymentReminderEscalationRepository extends JpaRepository<Payme
 
     long countByStatus(EscalationStatus status);
 
+    /** Escalations raised in [{@code from}, {@code before}), whatever their current status (calendar summary). */
+    @Query("SELECT COUNT(e) FROM PaymentReminderEscalation e WHERE e.escalatedAt >= :from "
+            + "AND e.escalatedAt < :before AND (:clientId IS NULL OR e.clientId = :clientId)")
+    long countEscalatedBetween(@Param("from") java.time.LocalDateTime from,
+                               @Param("before") java.time.LocalDateTime before, @Param("clientId") UUID clientId);
+
     @Query("SELECT e FROM PaymentReminderEscalation e WHERE (:status IS NULL OR e.status = :status) "
             + "AND (:clientId IS NULL OR e.clientId = :clientId) "
             + "AND (:assignedTo IS NULL OR e.assignedToUserId = :assignedTo)")

@@ -19,6 +19,7 @@ import com.AccountReceivableManagement.entity_enums.collections.ReminderEnums.Re
 import com.AccountReceivableManagement.entity_enums.collections.ReminderEnums.ReminderStage;
 import com.AccountReceivableManagement.entity_enums.collections.ReminderEnums.ReminderStatus;
 import com.AccountReceivableManagement.entity_enums.collections.ReminderEnums.ReminderTrigger;
+import com.AccountReceivableManagement.entity_enums.invoice_generation.InvoiceDeliveryStatus;
 import com.AccountReceivableManagement.entity_enums.invoice_generation.InvoiceStatus;
 import com.AccountReceivableManagement.global_exception_handler.GlobalExceptionHandler;
 import com.AccountReceivableManagement.repo.client.ClientRepository;
@@ -27,6 +28,7 @@ import com.AccountReceivableManagement.repo.collections.PaymentReminderEventRepo
 import com.AccountReceivableManagement.repo.collections.PaymentReminderPolicyRepository;
 import com.AccountReceivableManagement.repo.collections.PaymentReminderRepository;
 import com.AccountReceivableManagement.repo.collections.PaymentReminderRuleRepository;
+import com.AccountReceivableManagement.repo.invoice_generation.InvoiceDeliveryRepository;
 import com.AccountReceivableManagement.repo.invoice_generation.InvoiceRepository;
 import com.AccountReceivableManagement.repo.receivable.ReceivableRepository;
 import com.AccountReceivableManagement.security.Actor;
@@ -54,11 +56,14 @@ import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -86,6 +91,9 @@ import java.util.UUID;
 public class PaymentReminderService {
 
     static final Set<ReminderStatus> SENT_STATES = EnumSet.of(ReminderStatus.SENT, ReminderStatus.SIMULATED);
+    /** Approved statuses a delivered invoice can have (as in {@code ReceivableServiceImpl.validateInvoiceDispatched}). */
+    static final Set<InvoiceStatus> DISPATCHABLE_STATUSES = EnumSet.of(InvoiceStatus.SENT, InvoiceStatus.READY_TO_SEND,
+            InvoiceStatus.APPROVED);
     private static final Set<IneligibleReason> OVERRIDABLE = EnumSet.of(IneligibleReason.COMMITMENT_ACTIVE,
             IneligibleReason.TOO_SOON);
     private static final Set<PromiseStatus> COMMITMENT_ACTIVE = EnumSet.of(PromiseStatus.PENDING,
@@ -108,11 +116,14 @@ public class PaymentReminderService {
     private final PaymentReminderEventRepository eventRepository;
     private final ReceivableRepository receivableRepository;
     private final InvoiceRepository invoiceRepository;
+    private final InvoiceDeliveryRepository deliveryRepository;
     private final ClientRepository clientRepository;
     private final PaymentPromiseService promiseService;
     private final EmailService emailService;
     private final FinancialActionAuthorizer authorizer;
     private final TransactionTemplate tx;
+    /** Read-only transactions for the calendar: a calendar read can never write. */
+    private final TransactionTemplate readTx;
     private final Clock clock;
 
     @Autowired
@@ -122,12 +133,13 @@ public class PaymentReminderService {
                                   PaymentReminderEscalationRepository escalationRepository,
                                   PaymentReminderEventRepository eventRepository,
                                   ReceivableRepository receivableRepository, InvoiceRepository invoiceRepository,
+                                  InvoiceDeliveryRepository deliveryRepository,
                                   ClientRepository clientRepository, PaymentPromiseService promiseService,
                                   EmailService emailService, FinancialActionAuthorizer authorizer,
                                   PlatformTransactionManager transactionManager) {
         this(policyRepository, ruleRepository, reminderRepository, escalationRepository, eventRepository,
-                receivableRepository, invoiceRepository, clientRepository, promiseService, emailService, authorizer,
-                transactionManager, Clock.systemDefaultZone());
+                receivableRepository, invoiceRepository, deliveryRepository, clientRepository, promiseService,
+                emailService, authorizer, transactionManager, Clock.systemDefaultZone());
     }
 
     public PaymentReminderService(PaymentReminderPolicyRepository policyRepository,
@@ -136,6 +148,7 @@ public class PaymentReminderService {
                                   PaymentReminderEscalationRepository escalationRepository,
                                   PaymentReminderEventRepository eventRepository,
                                   ReceivableRepository receivableRepository, InvoiceRepository invoiceRepository,
+                                  InvoiceDeliveryRepository deliveryRepository,
                                   ClientRepository clientRepository, PaymentPromiseService promiseService,
                                   EmailService emailService, FinancialActionAuthorizer authorizer,
                                   PlatformTransactionManager transactionManager, Clock clock) {
@@ -146,11 +159,14 @@ public class PaymentReminderService {
         this.eventRepository = eventRepository;
         this.receivableRepository = receivableRepository;
         this.invoiceRepository = invoiceRepository;
+        this.deliveryRepository = deliveryRepository;
         this.clientRepository = clientRepository;
         this.promiseService = promiseService;
         this.emailService = emailService;
         this.authorizer = authorizer;
         this.tx = new TransactionTemplate(transactionManager);
+        this.readTx = new TransactionTemplate(transactionManager);
+        this.readTx.setReadOnly(true);
         this.clock = clock;
     }
 
@@ -302,7 +318,7 @@ public class PaymentReminderService {
         PaymentReminderPolicy p = policy.entity();
 
         IneligibleReason reason = null;
-        if (invoice.getStatus() != InvoiceStatus.SENT) {
+        if (!isDispatched(invoice)) {
             reason = IneligibleReason.INVOICE_NOT_SENT;
         } else if (due == null) {
             reason = IneligibleReason.NO_DUE_DATE;
@@ -320,6 +336,23 @@ public class PaymentReminderService {
             reason = IneligibleReason.TOO_SOON;
         }
         return new Position(r, invoice, recipient, today, daysOverdue, stage, rule, commitment, sent, last, reason);
+    }
+
+    /**
+     * Whether the invoice was delivered to the customer - the same rule as
+     * {@code ReceivableServiceImpl.validateInvoiceDispatched}, which decides whether a receivable may exist: an
+     * approved status ({@link #DISPATCHABLE_STATUSES}; READY_TO_SEND and APPROVED cover invoices delivered before
+     * the SENT status existed) AND at least one SENT (or local-demo SIMULATED) delivery record. A status alone is
+     * never enough. Read only: neither the invoice nor its deliveries are changed.
+     */
+    boolean isDispatched(Invoice invoice) {
+        return invoice != null && DISPATCHABLE_STATUSES.contains(invoice.getStatus())
+                && hasSuccessfulDelivery(invoice.getInvoiceId());
+    }
+
+    private boolean hasSuccessfulDelivery(UUID invoiceId) {
+        return deliveryRepository.existsByInvoiceIdAndStatus(invoiceId, InvoiceDeliveryStatus.SENT)
+                || deliveryRepository.existsByInvoiceIdAndStatus(invoiceId, InvoiceDeliveryStatus.SIMULATED);
     }
 
     /** The invoice's OPEN commitment schedule with its derived status (read from Promise-to-Pay, never changed). */
@@ -880,6 +913,167 @@ public class PaymentReminderService {
         return tx.execute(s -> view(load(reminderId)));
     }
 
+    // ================================================================ calendar (read only)
+
+    /** Widest calendar range accepted (a year, leap day included) - the calendar never reads unbounded. */
+    static final int MAX_CALENDAR_DAYS = 366;
+    /** Calendar sort fields (API name -> entity property). */
+    private static final Map<String, String> CALENDAR_SORT = Map.of(
+            "SCHEDULEDDATE", "scheduledDate", "SCHEDULEDAT", "scheduledDate", "DUEDATE", "dueDate",
+            "INVOICENUMBER", "invoiceNumber", "CUSTOMERNAME", "clientName", "STATUS", "status",
+            "CREATEDAT", "createdAt", "SENTAT", "sentAt");
+
+    /**
+     * Reminders whose scheduled date falls in [{@code startDate}, {@code endDate}] (both inclusive, the application's
+     * time zone), whatever their status - history included - with the invoice's current outstanding balance, open
+     * escalation and open commitment. Read only: nothing is scheduled, sent, escalated or changed. Invoice, escalation
+     * and commitment details are read in bulk for the page (no per-row queries).
+     */
+    public PagedResponse<ReminderDtos.CalendarItem> calendar(LocalDate startDate, LocalDate endDate, UUID customerId,
+                                                             UUID invoiceId, String status, int page, int size,
+                                                             String sort) {
+        checkCalendarRange(startDate, endDate);
+        checkPage(page, size);
+        ReminderStatus wanted = parse(ReminderStatus.class, status, "status");
+        Sort order = calendarSort(sort);
+        return readTx.execute(s -> {
+            checkCalendarFilters(customerId, invoiceId);
+            Page<PaymentReminder> result = reminderRepository.search(wanted, customerId, invoiceId, startDate, endDate,
+                    PageRequest.of(page, size, order));
+            List<PaymentReminder> rows = result.getContent();
+            if (rows.isEmpty()) {
+                return PagedResponse.of(result, List.<ReminderDtos.CalendarItem>of());
+            }
+            PaymentReminderPolicy policy = currentPolicy().entity();
+            Set<UUID> invoiceIds = new HashSet<>();
+            Set<UUID> receivableIds = new HashSet<>();
+            for (PaymentReminder r : rows) {
+                invoiceIds.add(r.getInvoiceId());
+                receivableIds.add(r.getReceivableId());
+            }
+            Map<UUID, Receivable> receivables = new HashMap<>();
+            receivableRepository.findAllById(receivableIds).forEach(r -> receivables.put(r.getReceivableId(), r));
+            Map<UUID, PaymentReminderEscalation> escalations = new HashMap<>();
+            escalationRepository.findByActiveKeyIn(invoiceIds).forEach(e -> escalations.put(e.getInvoiceId(), e));
+            Map<UUID, CollectionsDtos.PromiseRow> commitments = promiseService.openCommitments(invoiceIds);
+            return PagedResponse.of(result, rows.stream().map(r -> calendarItem(r, policy,
+                    receivables.get(r.getReceivableId()), escalations.get(r.getInvoiceId()),
+                    commitments.get(r.getInvoiceId()))).toList());
+        });
+    }
+
+    /**
+     * Counts of the reminders scheduled in the same range as {@link #calendar} (optionally one customer's), each
+     * counted once by its persisted status, plus the PENDING/FAILED ones held back by an active commitment and the
+     * escalations raised in the range. Read only.
+     */
+    public ReminderDtos.CalendarSummary calendarSummary(LocalDate startDate, LocalDate endDate, UUID customerId) {
+        checkCalendarRange(startDate, endDate);
+        return readTx.execute(s -> {
+            checkCalendarFilters(customerId, null);
+            Map<ReminderStatus, Long> counts = new EnumMap<>(ReminderStatus.class);
+            for (Object[] row : reminderRepository.countByStatusScheduledBetween(startDate, endDate, customerId)) {
+                counts.put((ReminderStatus) row[0], ((Number) row[1]).longValue());
+            }
+            long paused = 0;
+            if (Boolean.TRUE.equals(currentPolicy().entity().getPauseWhileCommitmentActive())) {
+                List<UUID> held = reminderRepository.findNonOverriddenInvoiceIdsScheduledBetween(
+                        EnumSet.of(ReminderStatus.PENDING, ReminderStatus.FAILED), startDate, endDate, customerId);
+                Map<UUID, CollectionsDtos.PromiseRow> commitments = promiseService.openCommitments(new HashSet<>(held));
+                paused = held.stream().filter(id -> commitmentActive(commitments.get(id))).count();
+            }
+            long escalated = escalationRepository.countEscalatedBetween(startDate.atStartOfDay(),
+                    endDate.plusDays(1).atStartOfDay(), customerId);
+            return new ReminderDtos.CalendarSummary(startDate, endDate, customerId,
+                    counts.values().stream().mapToLong(Long::longValue).sum(),
+                    counts.getOrDefault(ReminderStatus.PENDING, 0L), counts.getOrDefault(ReminderStatus.SENDING, 0L),
+                    counts.getOrDefault(ReminderStatus.SENT, 0L), counts.getOrDefault(ReminderStatus.SIMULATED, 0L),
+                    counts.getOrDefault(ReminderStatus.FAILED, 0L), counts.getOrDefault(ReminderStatus.SKIPPED, 0L),
+                    counts.getOrDefault(ReminderStatus.CANCELLED, 0L), paused, escalated);
+        });
+    }
+
+    private static ReminderDtos.CalendarItem calendarItem(PaymentReminder r, PaymentReminderPolicy policy,
+                                                          Receivable receivable, PaymentReminderEscalation escalation,
+                                                          CollectionsDtos.PromiseRow commitment) {
+        // Same states the reschedule / cancel / send-existing endpoints accept.
+        boolean actionable = r.getStatus() == ReminderStatus.PENDING || r.getStatus() == ReminderStatus.FAILED;
+        // Held back by an active commitment, unless Finance already recorded an override on this reminder.
+        boolean paused = actionable && Boolean.TRUE.equals(policy.getPauseWhileCommitmentActive())
+                && commitmentActive(commitment) && r.getOverrideReason() == null;
+        return new ReminderDtos.CalendarItem(r.getPaymentReminderId(), r.getInvoiceId(), r.getInvoiceNumber(),
+                r.getClientId(), r.getClientName(), r.getRecipientEmail(),
+                receivable != null ? receivable.getOutstandingBalance() : null, r.getOutstandingAtSend(),
+                receivable != null && receivable.getCurrencyCode() != null ? receivable.getCurrencyCode()
+                        : r.getCurrencyCode(),
+                r.getScheduledDate(), r.getDueDate(), r.getSentAt(), r.getLastAttemptAt(), r.getStatus(),
+                DELIVERY_STATUS, r.getStage(), r.getTriggerType(), r.getOffsetDays(),
+                r.getAttempts() != null ? r.getAttempts() : 0, policy.getMaxSendAttempts(), r.getFailureReason(),
+                r.getSkipReason(), r.getCancelledAt(), r.getCancelReason(),
+                escalation != null ? escalation.getPaymentReminderEscalationId() : null,
+                escalation != null ? escalation.getStatus() : null,
+                commitment != null ? commitment.status() : null,
+                commitment != null ? commitment.nextPromisedDate() : null,
+                paused, paused ? IneligibleReason.COMMITMENT_ACTIVE : null, actionable, actionable, actionable,
+                paused);
+    }
+
+    private static boolean commitmentActive(CollectionsDtos.PromiseRow commitment) {
+        return commitment != null && COMMITMENT_ACTIVE.contains(commitment.status());
+    }
+
+    private static void checkCalendarRange(LocalDate startDate, LocalDate endDate) {
+        if (startDate == null || endDate == null) {
+            throw new GlobalExceptionHandler.ValidationException("startDate and endDate are required (yyyy-MM-dd).");
+        }
+        if (startDate.isAfter(endDate)) {
+            throw new GlobalExceptionHandler.ValidationException("startDate must be on or before endDate.");
+        }
+        if (ChronoUnit.DAYS.between(startDate, endDate) >= MAX_CALENDAR_DAYS) {
+            throw new GlobalExceptionHandler.ValidationException("The calendar range cannot exceed "
+                    + MAX_CALENDAR_DAYS + " days.");
+        }
+    }
+
+    private void checkCalendarFilters(UUID customerId, UUID invoiceId) {
+        if (customerId != null && clientRepository.findById(customerId).isEmpty()) {
+            throw new GlobalExceptionHandler.ResourceNotFoundException("Customer not found.");
+        }
+        if (invoiceId != null && !invoiceRepository.existsById(invoiceId)) {
+            throw new GlobalExceptionHandler.ResourceNotFoundException("Invoice not found.");
+        }
+    }
+
+    /** {@code field[,asc|desc]}, default {@code scheduledDate,asc}; ties broken by creation, then id (stable pages). */
+    static Sort calendarSort(String sort) {
+        String field = "scheduledDate";
+        Sort.Direction direction = Sort.Direction.ASC;
+        if (sort != null && !sort.isBlank()) {
+            String[] parts = sort.split(",");
+            if (parts.length > 2) {
+                throw new GlobalExceptionHandler.ValidationException("sort must be 'field' or 'field,asc|desc'.");
+            }
+            field = CALENDAR_SORT.get(parts[0].trim().toUpperCase(Locale.ROOT));
+            if (field == null) {
+                throw new GlobalExceptionHandler.ValidationException("Invalid sort field '" + parts[0].trim()
+                        + "'. Allowed: scheduledDate (or scheduledAt), dueDate, invoiceNumber, customerName, status, "
+                        + "createdAt, sentAt.");
+            }
+            if (parts.length == 2) {
+                String dir = parts[1].trim().toUpperCase(Locale.ROOT);
+                if (!dir.equals("ASC") && !dir.equals("DESC")) {
+                    throw new GlobalExceptionHandler.ValidationException("Sort direction must be asc or desc.");
+                }
+                direction = Sort.Direction.valueOf(dir);
+            }
+        }
+        Sort order = Sort.by(direction, field);
+        if (!field.equals("createdAt")) {
+            order = order.and(Sort.by(Sort.Direction.ASC, "createdAt"));
+        }
+        return order.and(Sort.by(Sort.Direction.ASC, "paymentReminderId"));
+    }
+
     public ReminderDtos.Summary summary() {
         return tx.execute(s -> {
             Policy policy = currentPolicy();
@@ -914,11 +1108,28 @@ public class PaymentReminderService {
 
     // ================================================================ helpers
 
+    /**
+     * The invoice's receivable - the only source of its outstanding balance. Without one, says precisely why: the
+     * invoice does not exist, was never delivered (no successful delivery record / not approved), or was delivered
+     * but its receivable has not been created yet (created after delivery, or by the 15-minute receivable
+     * reconciliation / operations recovery). Never creates the receivable itself.
+     */
     private Receivable receivableOf(UUID invoiceId) {
-        return receivableRepository.findByInvoiceId(invoiceId).orElseThrow(() -> invoiceRepository.existsById(invoiceId)
-                ? new GlobalExceptionHandler.ValidationException("The invoice has not been sent to the customer, so "
-                + "it has no outstanding balance to remind about.")
-                : new GlobalExceptionHandler.ResourceNotFoundException("Invoice not found."));
+        Optional<Receivable> receivable = receivableRepository.findByInvoiceId(invoiceId);
+        if (receivable.isPresent()) {
+            return receivable.get();
+        }
+        Invoice invoice = invoiceRepository.findById(invoiceId)
+                .orElseThrow(() -> new GlobalExceptionHandler.ResourceNotFoundException("Invoice not found."));
+        if (!isDispatched(invoice)) {
+            throw new GlobalExceptionHandler.ValidationException("Invoice " + invoice.getInvoiceNumber()
+                    + " has not been delivered to the customer (status " + invoice.getStatus()
+                    + (hasSuccessfulDelivery(invoiceId) ? "" : ", no successful delivery record")
+                    + "); reminders are only possible after it is sent through the invoice delivery workflow.");
+        }
+        throw new GlobalExceptionHandler.ValidationException("Invoice " + invoice.getInvoiceNumber()
+                + " was delivered, but its receivable has not been created yet. It is created automatically by the "
+                + "receivable reconciliation (or by operations recovery); reminders are possible once it exists.");
     }
 
     /** Hard reasons that make any reminder pointless (paid, not sent, no due date, nobody to write to, limit). */
@@ -1018,7 +1229,8 @@ public class PaymentReminderService {
 
     private static String describe(Position p) {
         return switch (p.reason()) {
-            case INVOICE_NOT_SENT -> "The invoice has not been sent to the customer.";
+            case INVOICE_NOT_SENT -> "Invoice " + p.invoice().getInvoiceNumber() + " has not been delivered to the "
+                    + "customer (status " + p.invoice().getStatus() + " without a successful delivery record).";
             case NO_DUE_DATE -> "The invoice has no due date.";
             case FULLY_PAID -> "The invoice is fully paid; no reminder is sent.";
             case NO_RECIPIENT -> "Neither the invoice nor the customer has a valid email address.";
