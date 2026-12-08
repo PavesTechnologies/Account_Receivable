@@ -2,23 +2,28 @@ package com.AccountReceivableManagement.service_Imple.billing_data_acquisition;
 
 import com.AccountReceivableManagement.dto.billing_data_acquisition.BillingAcquisitionSummaryDto;
 import com.AccountReceivableManagement.dto.centralizeddto.PagedResponse;
+import com.AccountReceivableManagement.dto.projectbilling_config.BillingPeriodDto;
 import com.AccountReceivableManagement.entity.billing_data_acquisition.BillingAcquisition;
 import com.AccountReceivableManagement.entity.client_entity.Client;
 import com.AccountReceivableManagement.entity.project_entity.ProjectMasterReference;
 import com.AccountReceivableManagement.entity.projectbilling_config.BillingConfiguration;
 import com.AccountReceivableManagement.entity.projectbilling_config.BillingTypeMaster;
+import com.AccountReceivableManagement.entity_enums.billing_data_acquisition.AcquisitionNextAction;
+import com.AccountReceivableManagement.entity_enums.billing_data_acquisition.AcquisitionViewStatus;
 import com.AccountReceivableManagement.entity_enums.billing_data_acquisition.BillingAcquisitionStatus;
 import com.AccountReceivableManagement.entity_enums.billing_data_acquisition.BillingType;
 import com.AccountReceivableManagement.entity_enums.projectbilling_config.ApprovalStatus;
 import com.AccountReceivableManagement.entity_enums.projectbilling_config.BillingConfigurationStatus;
 import com.AccountReceivableManagement.repo.billing_data_acquisition.BillingAcquisitionRepository;
 import com.AccountReceivableManagement.repo.billing_data_acquisition.BillingSnapshotRepository;
+import com.AccountReceivableManagement.repo.invoice_generation.InvoiceRepository;
 import com.AccountReceivableManagement.repo.projectbilling_config.BillingConfigurationRepository;
 import com.AccountReceivableManagement.repo.projectbilling_config.BillingTypeMasterRepository;
+import com.AccountReceivableManagement.service_Imple.projectbilling_config.BillingOccurrenceServiceImpl;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
@@ -27,7 +32,9 @@ import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 
+import java.time.Clock;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -50,12 +57,39 @@ import static org.mockito.Mockito.when;
 @MockitoSettings(strictness = Strictness.LENIENT)
 class BillingDataAcquisitionOverviewServiceTest {
 
+    /** Fixed "today" so the current billing period is the same on every run. */
+    private static final LocalDate TODAY = LocalDate.of(2026, 9, 15);
+    private static final LocalDate PERIOD_START = LocalDate.of(2026, 9, 1);
+    private static final LocalDate PERIOD_END = LocalDate.of(2026, 9, 30);
+
     @Mock private BillingConfigurationRepository billingConfigurationRepository;
     @Mock private BillingAcquisitionRepository billingAcquisitionRepository;
     @Mock private BillingSnapshotRepository billingSnapshotRepository;
     @Mock private BillingTypeMasterRepository billingTypeMasterRepository;
+    @Mock private InvoiceRepository invoiceRepository;
+    @Mock private BillingOccurrenceServiceImpl billingOccurrenceService;
 
-    @InjectMocks private BillingDataAcquisitionServiceImpl service;
+    private BillingDataAcquisitionServiceImpl service;
+
+    @BeforeEach
+    void setUp() {
+        // Built by hand rather than @InjectMocks: the Clock has no mock to inject,
+        // and a null one fails inside period resolution rather than at construction.
+        service = new BillingDataAcquisitionServiceImpl(
+                billingConfigurationRepository, billingAcquisitionRepository, billingSnapshotRepository,
+                billingTypeMasterRepository, invoiceRepository, billingOccurrenceService,
+                Clock.fixed(TODAY.atStartOfDay(ZoneId.systemDefault()).toInstant(), ZoneId.systemDefault()));
+
+        when(billingOccurrenceService.resolveTimeAndMaterialBillingPeriods(any(), eq(TODAY)))
+                .thenReturn(List.of(BillingPeriodDto.builder()
+                        .periodStartDate(PERIOD_START).periodEndDate(PERIOD_END).build()));
+        when(billingAcquisitionRepository
+                .findTop12ByBillingConfiguration_BillingConfigurationIdOrderByBillingPeriodEndDescCreatedAtDesc(any()))
+                .thenReturn(List.of());
+        when(billingSnapshotRepository.findFirstByBillingConfigurationIdOrderByCreatedDateDesc(any()))
+                .thenReturn(Optional.empty());
+        when(invoiceRepository.findAllByBillingSnapshotIdIn(anyCollection())).thenReturn(List.of());
+    }
 
     private static BillingTypeMaster master(String name) {
         return BillingTypeMaster.builder().billingTypeId(UUID.randomUUID()).billingTypeName(name).build();
@@ -140,12 +174,14 @@ class BillingDataAcquisitionOverviewServiceTest {
         when(billingConfigurationRepository.findAcquisitionOverviewPage(any(), any(), any()))
                 .thenReturn(new PageImpl<>(List.of(bc), PageRequest.of(0, 10), 1));
         when(billingAcquisitionRepository
-                .findFirstByBillingConfiguration_BillingConfigurationIdOrderByCreatedAtDesc(
+                .findTop12ByBillingConfiguration_BillingConfigurationIdOrderByBillingPeriodEndDescCreatedAtDesc(
                         bc.getBillingConfigurationId()))
-                .thenReturn(Optional.of(BillingAcquisition.builder()
-                        .id(UUID.randomUUID()).status(BillingAcquisitionStatus.READY).build()));
-        when(billingSnapshotRepository.findFirstByBillingConfigurationIdOrderByCreatedDateDesc(
-                bc.getBillingConfigurationId())).thenReturn(Optional.empty());
+                .thenReturn(List.of(BillingAcquisition.builder()
+                        .id(UUID.randomUUID())
+                        .billingPeriodStart(PERIOD_START)
+                        .billingPeriodEnd(PERIOD_END)
+                        .status(BillingAcquisitionStatus.READY)
+                        .build()));
 
         PagedResponse<BillingAcquisitionSummaryDto> result = service.getAcquisitionOverview(null, 0, 10);
 
@@ -156,7 +192,10 @@ class BillingDataAcquisitionOverviewServiceTest {
         assertThat(row.getProjectName()).isEqualTo("ERP Rollout");
         assertThat(row.getProjectCode()).isEqualTo("ACME-ERP-01");
         assertThat(row.getBillingType()).isEqualTo("Timesheet Based");
-        assertThat(row.getStatus()).isEqualTo("READY");
+        assertThat(row.getStatus()).isEqualTo(AcquisitionViewStatus.READY.name());
+        assertThat(row.getNextAction()).isEqualTo(AcquisitionNextAction.GENERATE_INVOICE.name());
+        assertThat(row.getCurrentPeriod().start()).isEqualTo(PERIOD_START);
+        assertThat(row.getCurrentPeriod().end()).isEqualTo(PERIOD_END);
         assertThat(result.getTotalElements()).isEqualTo(1);
     }
 
@@ -165,15 +204,12 @@ class BillingDataAcquisitionOverviewServiceTest {
         BillingConfiguration bc = configuration(null, "Timesheet Based");
         when(billingConfigurationRepository.findAcquisitionOverviewPage(any(), any(), any()))
                 .thenReturn(new PageImpl<>(List.of(bc), PageRequest.of(0, 10), 1));
-        when(billingAcquisitionRepository
-                .findFirstByBillingConfiguration_BillingConfigurationIdOrderByCreatedAtDesc(any()))
-                .thenReturn(Optional.empty());
-        when(billingSnapshotRepository.findFirstByBillingConfigurationIdOrderByCreatedDateDesc(any()))
-                .thenReturn(Optional.empty());
 
         BillingAcquisitionSummaryDto row = service.getAcquisitionOverview(null, 0, 10).getContent().get(0);
 
         assertThat(row.getProjectCode()).isNull();
-        assertThat(row.getStatus()).isEqualTo(BillingAcquisitionStatus.NOT_ACQUIRED.name());
+        assertThat(row.getStatus()).isEqualTo(AcquisitionViewStatus.NOT_ACQUIRED.name());
+        assertThat(row.getNextAction()).isEqualTo(AcquisitionNextAction.ACQUIRE.name());
+        assertThat(row.getLastBilled()).isNull();
     }
 }
