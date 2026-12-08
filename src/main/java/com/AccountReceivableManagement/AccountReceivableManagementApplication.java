@@ -12,4 +12,4 @@ public class AccountReceivableManagementApplication {
 		SpringApplication.run(AccountReceivableManagementApplication.class, args);
 	}
 
-}
+} 

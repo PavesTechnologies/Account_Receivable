@@ -627,8 +627,31 @@ public class PaymentService {
 
     @Transactional(readOnly = true)
     public List<PaymentDtos.PaymentSummary> list(PaymentStatus status, UUID clientId, int limit) {
-        return paymentRepository.search(status, clientId, PageRequest.of(0, Math.max(1, Math.min(limit, 200))))
-                .stream().map(this::summary).toList();
+        return list(status, clientId, null, limit);
+    }
+
+    /**
+     * Payments, newest first. {@code applicationState} (UNAPPLIED, PARTIALLY_APPLIED, FULLY_APPLIED) only exists for
+     * POSTED payments, so it implies status POSTED; the limit applies after the filter.
+     */
+    @Transactional(readOnly = true)
+    public List<PaymentDtos.PaymentSummary> list(PaymentStatus status, UUID clientId,
+                                                 PaymentDtos.ApplicationState applicationState, int limit) {
+        int max = Math.max(1, Math.min(limit, 200));
+        if (applicationState == null) {
+            return paymentRepository.search(status, clientId, PageRequest.of(0, max)).stream().map(this::summary).toList();
+        }
+        if (status != null && status != PaymentStatus.POSTED) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "applicationState applies to POSTED payments only; omit status or use status=POSTED.");
+        }
+        List<UUID> ids = postedApplication(clientId).stream()
+                .filter(r -> r.state() == applicationState)
+                .sorted(java.util.Comparator.comparing(PostedApplication::paymentDate)
+                        .thenComparing(PostedApplication::createdAt, java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder()))
+                        .reversed())
+                .limit(max).map(PostedApplication::paymentId).toList();
+        return summaries(ids);
     }
 
     /** A client's posted payments that still have unapplied (on-account) cash. */
@@ -638,6 +661,68 @@ public class PaymentService {
                 .map(this::summary)
                 .filter(s -> s.unappliedAmount().signum() > 0)
                 .toList();
+    }
+
+    /**
+     * Posted payments with unapplied cash - of one client, or of every client when {@code clientId} is null - oldest
+     * payment first, one page, with totals per currency over all matching payments. Same unapplied rule as
+     * {@link #unapplied}: amount minus ACTIVE allocations.
+     */
+    @Transactional(readOnly = true)
+    public PaymentDtos.UnappliedPayments unappliedPayments(UUID clientId, int page, int size) {
+        if (page < 0 || size < 1 || size > 200) {
+            throw new GlobalExceptionHandler.ValidationException("page must be >= 0 and size between 1 and 200.");
+        }
+        List<PostedApplication> open = postedApplication(clientId).stream()
+                .filter(r -> r.unapplied().signum() > 0)
+                .sorted(java.util.Comparator.comparing(PostedApplication::paymentDate)
+                        .thenComparing(PostedApplication::createdAt, java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder()))
+                        .thenComparing(PostedApplication::paymentId))
+                .toList();
+        Map<String, BigDecimal> amounts = new java.util.TreeMap<>();
+        Map<String, Long> counts = new java.util.TreeMap<>();
+        for (PostedApplication r : open) {
+            amounts.merge(r.currency(), r.unapplied(), BigDecimal::add);
+            counts.merge(r.currency(), 1L, Long::sum);
+        }
+        int from = (int) Math.min((long) page * size, open.size());
+        int to = Math.min(from + size, open.size());
+        List<PaymentDtos.PaymentSummary> content = summaries(open.subList(from, to).stream()
+                .map(PostedApplication::paymentId).toList());
+        return new PaymentDtos.UnappliedPayments(
+                com.AccountReceivableManagement.dto.centralizeddto.PagedResponse.of(
+                        new org.springframework.data.domain.PageImpl<>(content, PageRequest.of(page, size), open.size()),
+                        content),
+                amounts.entrySet().stream().map(e -> new PaymentDtos.UnappliedCurrencyTotal(e.getKey(),
+                        counts.get(e.getKey()), e.getValue())).toList());
+    }
+
+    /** A POSTED payment with its ACTIVE allocations (one grouped query for any number of payments). */
+    private record PostedApplication(UUID paymentId, String currency, BigDecimal amount, BigDecimal allocated,
+                                     LocalDate paymentDate, LocalDateTime createdAt) {
+        BigDecimal unapplied() {
+            return amount.subtract(allocated);
+        }
+
+        PaymentDtos.ApplicationState state() {
+            return allocated.signum() == 0 ? PaymentDtos.ApplicationState.UNAPPLIED
+                    : unapplied().signum() == 0 ? PaymentDtos.ApplicationState.FULLY_APPLIED
+                    : PaymentDtos.ApplicationState.PARTIALLY_APPLIED;
+        }
+    }
+
+    private List<PostedApplication> postedApplication(UUID clientId) {
+        return paymentRepository.postedWithActiveAllocations(clientId).stream()
+                .map(r -> new PostedApplication((UUID) r[0], (String) r[1], (BigDecimal) r[2], (BigDecimal) r[3],
+                        (LocalDate) r[4], (LocalDateTime) r[5]))
+                .toList();
+    }
+
+    /** Summaries of the given payments, in the given order. */
+    private List<PaymentDtos.PaymentSummary> summaries(List<UUID> ids) {
+        Map<UUID, Payment> byId = new java.util.HashMap<>();
+        paymentRepository.findAllById(ids).forEach(p -> byId.put(p.getPaymentId(), p));
+        return ids.stream().map(byId::get).filter(java.util.Objects::nonNull).map(this::summary).toList();
     }
 
     @Transactional(readOnly = true)

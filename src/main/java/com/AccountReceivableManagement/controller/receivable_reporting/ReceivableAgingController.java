@@ -101,6 +101,21 @@ public class ReceivableAgingController {
                         toDate, search), page, size, sortBy, sortDirection)));
     }
 
+    /**
+     * Collection performance per currency over [from, to] (defaults: month to date). Cash collected and
+     * applied, opening/closing receivables, collection rate, period-end DSO, days to pay and paid-by-due-date share;
+     * definitions in ReceivableReportingService#collectionPerformance.
+     */
+    @GetMapping("/collections/performance")
+    public ResponseEntity<ApiResponse<ReceivableReportingDtos.CollectionPerformance>> collectionPerformance(
+            @RequestParam(name = "from", required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
+            @RequestParam(name = "to", required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to,
+            @RequestParam(required = false) UUID customerId,
+            @RequestParam(required = false) String currency) {
+        return ResponseEntity.ok(ApiResponse.success("Collection performance retrieved.",
+                service.collectionPerformance(from, to, customerId, currency)));
+    }
+
     /** Invoices past their due date with a balance; most overdue first by default. */
     @GetMapping("/overdue")
     public ResponseEntity<ApiResponse<ReceivableReportingDtos.AgingPage<ReceivableReportingDtos.AgingInvoice>>> overdue(

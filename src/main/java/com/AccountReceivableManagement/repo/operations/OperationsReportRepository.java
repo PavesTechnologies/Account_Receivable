@@ -7,6 +7,9 @@ import com.AccountReceivableManagement.entity_enums.invoice_generation.InvoiceSt
 import com.AccountReceivableManagement.entity_enums.projectbilling_config.ApprovalStatus;
 import com.AccountReceivableManagement.entity_enums.projectbilling_config.BillingPeriodStatus;
 import com.AccountReceivableManagement.entity_enums.projectbilling_config.InvoiceGenerationType;
+import com.AccountReceivableManagement.entity_enums.payment.PaymentAllocationStatus;
+import com.AccountReceivableManagement.entity_enums.payment.PaymentReversalStatus;
+import com.AccountReceivableManagement.entity_enums.payment.PaymentStatus;
 import com.AccountReceivableManagement.entity_enums.receivable.ReceivableStatus;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
@@ -362,17 +365,94 @@ public class OperationsReportRepository {
     }
 
     /**
-     * No process reduces a balance yet (ReceivableStatus), so an OUTSTANDING
-     * balance different from the invoice amount, or any balance above it or
-     * below zero, is unexpected.
+     * Payment Tracking only lowers a balance by posted allocations, never below
+     * zero, so a balance below zero or above the invoice amount is impossible.
+     * (Whether the balance matches the allocations, and the status the
+     * balance, are separate checks - see {@link #receivableBalancesWithAllocations}.)
      * [receivableId, invoiceNumber, invoiceId, invoiceAmount, outstandingBalance, status]
      */
     public void unexpectedReceivableBalances(Consumer<Object[]> sink) {
         stream("SELECT rc.receivableId, rc.invoiceNumber, rc.invoice.invoiceId, rc.invoiceAmount, "
                 + "rc.outstandingBalance, rc.status FROM Receivable rc "
-                + "WHERE rc.outstandingBalance > rc.invoiceAmount OR rc.outstandingBalance < 0 "
-                + "OR (rc.status = :outstanding AND rc.outstandingBalance <> rc.invoiceAmount)",
-                Map.of("outstanding", ReceivableStatus.OUTSTANDING), sink);
+                + "WHERE rc.outstandingBalance > rc.invoiceAmount OR rc.outstandingBalance < 0",
+                Map.of(), sink);
+    }
+
+    // ================================================================ reconciliation: payments
+
+    /**
+     * Every receivable with the sum of the ACTIVE allocations of POSTED
+     * payments (the rule of PaymentService.recompute). One grouped query.
+     * [receivableId, invoiceNumber, invoiceId, invoiceAmount, outstandingBalance, status, postedAllocated]
+     */
+    public void receivableBalancesWithAllocations(Consumer<Object[]> sink) {
+        stream("SELECT rc.receivableId, rc.invoiceNumber, i.invoiceId, rc.invoiceAmount, rc.outstandingBalance, "
+                + "rc.status, COALESCE(SUM(CASE WHEN a.status = :active AND p.status = :posted "
+                + "THEN a.amount ELSE 0 END), 0) "
+                + "FROM Receivable rc JOIN rc.invoice i "
+                + "LEFT JOIN PaymentAllocation a ON a.receivableId = rc.receivableId "
+                + "LEFT JOIN Payment p ON p.paymentId = a.paymentId "
+                + "GROUP BY rc.receivableId, rc.invoiceNumber, i.invoiceId, rc.invoiceAmount, rc.outstandingBalance, "
+                + "rc.status",
+                Map.of("active", PaymentAllocationStatus.ACTIVE, "posted", PaymentStatus.POSTED), sink);
+    }
+
+    /** [paymentId, transactionReference, amount, activeAllocated, currencyCode] */
+    public void overAllocatedPayments(Consumer<Object[]> sink) {
+        stream("SELECT p.paymentId, p.transactionReference, p.amount, SUM(a.amount), p.currencyCode "
+                + "FROM PaymentAllocation a, Payment p WHERE p.paymentId = a.paymentId AND a.status = :active "
+                + "GROUP BY p.paymentId, p.transactionReference, p.amount, p.currencyCode "
+                + "HAVING SUM(a.amount) > p.amount",
+                Map.of("active", PaymentAllocationStatus.ACTIVE), sink);
+    }
+
+    /** [paymentId, transactionReference, invoiceId, invoiceNumber, paymentStatus, amount, allocationId] */
+    public void activeAllocationsOfUnpostedPayments(Consumer<Object[]> sink) {
+        stream("SELECT p.paymentId, p.transactionReference, a.invoiceId, a.invoiceNumber, p.status, a.amount, "
+                + "a.paymentAllocationId FROM PaymentAllocation a, Payment p "
+                + "WHERE p.paymentId = a.paymentId AND a.status = :active AND p.status <> :posted",
+                Map.of("active", PaymentAllocationStatus.ACTIVE, "posted", PaymentStatus.POSTED), sink);
+    }
+
+    /**
+     * ACTIVE allocations whose payment, receivable and invoice currencies differ (case ignored; a missing
+     * currency counts as a difference).
+     * [paymentId, transactionReference, invoiceId, invoiceNumber, paymentCurrency, receivableCurrency,
+     *  invoiceCurrency, allocationId]
+     */
+    public void allocationCurrencyMismatches(Consumer<Object[]> sink) {
+        stream("SELECT p.paymentId, p.transactionReference, i.invoiceId, a.invoiceNumber, p.currencyCode, "
+                + "rc.currencyCode, i.currencyCode, a.paymentAllocationId "
+                + "FROM PaymentAllocation a, Payment p, Receivable rc JOIN rc.invoice i "
+                + "WHERE p.paymentId = a.paymentId AND rc.receivableId = a.receivableId AND a.status = :active "
+                + "AND (rc.currencyCode IS NULL OR i.currencyCode IS NULL "
+                + "OR upper(p.currencyCode) <> upper(rc.currencyCode) OR upper(p.currencyCode) <> upper(i.currencyCode))",
+                Map.of("active", PaymentAllocationStatus.ACTIVE), sink);
+    }
+
+    /**
+     * POSTED payments recorded before the cut-off with their ACTIVE allocations; the caller keeps those with
+     * unapplied cash. A legacy row without {@code postedAt} is aged by its payment date.
+     * [paymentId, transactionReference, clientName, amount, currencyCode, postedAt, paymentDate, activeAllocated]
+     */
+    public void postedPaymentsBefore(LocalDateTime cutoff, Consumer<Object[]> sink) {
+        stream("SELECT p.paymentId, p.transactionReference, p.clientName, p.amount, p.currencyCode, p.postedAt, "
+                + "p.paymentDate, COALESCE(SUM(CASE WHEN a.status = :active THEN a.amount ELSE 0 END), 0) "
+                + "FROM Payment p LEFT JOIN PaymentAllocation a ON a.paymentId = p.paymentId "
+                + "WHERE p.status = :posted AND (p.postedAt < :cutoff "
+                + "OR (p.postedAt IS NULL AND p.paymentDate < :cutoffDate)) "
+                + "GROUP BY p.paymentId, p.transactionReference, p.clientName, p.amount, p.currencyCode, p.postedAt, "
+                + "p.paymentDate",
+                Map.of("active", PaymentAllocationStatus.ACTIVE, "posted", PaymentStatus.POSTED, "cutoff", cutoff,
+                        "cutoffDate", cutoff.toLocalDate()), sink);
+    }
+
+    /** [paymentId, transactionReference, reversalId, requestedAt, requestedBy, amount, currencyCode] */
+    public void reversalsPendingSince(LocalDateTime cutoff, Consumer<Object[]> sink) {
+        stream("SELECT p.paymentId, p.transactionReference, v.paymentReversalId, v.requestedAt, v.requestedBy, "
+                + "p.amount, p.currencyCode FROM PaymentReversal v, Payment p "
+                + "WHERE p.paymentId = v.paymentId AND v.status = :pending AND v.requestedAt < :cutoff",
+                Map.of("pending", PaymentReversalStatus.PENDING_APPROVAL, "cutoff", cutoff), sink);
     }
 
     /** [invoiceId, receivable count] */

@@ -28,7 +28,12 @@ public final class ReceivableReportingDtos {
                                LocalDate invoiceDate, LocalDate dueDate, boolean dueDateMissing,
                                BigDecimal invoiceAmount, BigDecimal allocatedAmount, BigDecimal outstandingAmount,
                                long daysOverdue, ReceivableAging.Bucket agingBucket, String currency,
-                               InvoiceStatus invoiceStatus, PaymentDtos.InvoicePaymentStatus paymentStatus) {
+                               InvoiceStatus invoiceStatus, PaymentDtos.InvoicePaymentStatus paymentStatus,
+                               LocalDate lastPaymentDate) {
+        /*
+         * lastPaymentDate (Phase 7, additive): the latest customer payment date among the allocations in effect on the
+         * reporting date; null when nothing is applied.
+         */
     }
 
     /** Outstanding per aging bucket for one currency. */
@@ -89,5 +94,25 @@ public final class ReceivableReportingDtos {
      */
     public record LedgerSummary(UUID customerId, String customerName, String customerGstin, String customerEmail,
                                 LocalDate asOfDate, List<LedgerCurrencySummary> currencies) {
+    }
+
+    // ------------------------------------------------------------------ collection performance
+
+    /**
+     * Collection performance of one currency over [from, to] (definitions: ReceivableReportingService
+     * #collectionPerformance). Ratios are null when their denominator is zero or their population empty.
+     * {@code collectionRatePercent} and {@code paidByDueDatePercent} are percentages (0-100, 2 decimals).
+     */
+    public record CurrencyCollectionPerformance(String currency, BigDecimal openingReceivables, BigDecimal invoiced,
+                                                BigDecimal cashCollected, long paymentsCollected,
+                                                BigDecimal cashApplied, BigDecimal closingReceivables,
+                                                BigDecimal collectionRatePercent, BigDecimal dsoDays,
+                                                long invoicesSettled, BigDecimal averageDaysToPay,
+                                                BigDecimal medianDaysToPay, long invoicesDue,
+                                                long invoicesPaidByDueDate, BigDecimal paidByDueDatePercent) {
+    }
+
+    public record CollectionPerformance(LocalDate fromDate, LocalDate toDate, long daysInPeriod, UUID customerId,
+                                        String currency, List<CurrencyCollectionPerformance> currencies) {
     }
 }

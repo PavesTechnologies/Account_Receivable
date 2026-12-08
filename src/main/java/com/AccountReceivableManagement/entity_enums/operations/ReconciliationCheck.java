@@ -5,7 +5,8 @@ import lombok.Getter;
 /**
  * Financial reconciliation checks over the persisted billing chain
  * (source → snapshot/occurrence → tax calculation → invoice → document →
- * delivery → receivable, and the automatic billing run that links them).
+ * delivery → receivable, and the automatic billing run that links them) and
+ * over Payment Tracking (payment → allocation → receivable balance, reversals).
  * Each check only reads; a finding is reported for investigation and
  * authorized correction, never corrected automatically. Severity, impact,
  * owner and corrective action are the exception-management defaults of
@@ -124,18 +125,55 @@ public enum ReconciliationCheck {
             Owner.FINANCE,
             "Authorized correction of the receivable; never edit balances to force a match."),
     RECEIVABLE_BALANCE_UNEXPECTED(Severity.HIGH, RecordType.RECEIVABLE,
-            "Outstanding balance differs from the invoice amount although no payment process exists yet, "
-                    + "or exceeds it.",
+            "Outstanding balance is impossible: below zero or above the invoice amount. Payment Tracking only "
+                    + "ever lowers a balance by posted allocations, down to zero.",
             Owner.FINANCE,
-            "Investigate who changed the balance (audit); authorized correction."),
+            "Investigate who changed the balance (receivable and payment audit history); authorized correction."),
     DUPLICATE_RECEIVABLE(Severity.CRITICAL, RecordType.INVOICE,
             "More than one receivable for the same invoice - amount owed counted twice.",
             Owner.AR_ENGINEERING,
-            "Verify uk_receivable_invoice exists (runbook §7); Finance decides the correction.");
+            "Verify uk_receivable_invoice exists (runbook §7); Finance decides the correction."),
+
+    // ---------------------------------------------------------------- payments and allocations
+
+    RECEIVABLE_BALANCE_VS_ALLOCATIONS(Severity.CRITICAL, RecordType.RECEIVABLE,
+            "Stored outstanding balance differs from the invoice amount minus the ACTIVE allocations of POSTED "
+                    + "payments - the balance shown and aged is not what the payments say.",
+            Owner.AR_ENGINEERING,
+            "Compare GET /api/v1/payments/invoices/{id}/balance with the receivable; find the change that bypassed "
+                    + "Payment Tracking. Never edit the balance to force a match - re-run the payment action."),
+    RECEIVABLE_STATUS_INCONSISTENT(Severity.MEDIUM, RecordType.RECEIVABLE,
+            "Payment status does not agree with the stored balance (OUTSTANDING = nothing paid, PARTIALLY_PAID = "
+                    + "balance between zero and the invoice amount, SETTLED = zero).",
+            Owner.AR_ENGINEERING,
+            "Find the change that bypassed Payment Tracking; authorized correction of the status."),
+    PAYMENT_OVER_ALLOCATED(Severity.CRITICAL, RecordType.PAYMENT,
+            "A payment's ACTIVE allocations add up to more than the payment - cash applied that was never received.",
+            Owner.FINANCE,
+            "Unallocate the excess through Payment Tracking (audited); investigate how it was allocated."),
+    ALLOCATION_ON_UNPOSTED_PAYMENT(Severity.CRITICAL, RecordType.PAYMENT,
+            "An ACTIVE allocation belongs to a payment that is not POSTED (e.g. reversed, rejected or still a "
+                    + "draft) - an invoice looks paid by money that does not count.",
+            Owner.AR_ENGINEERING,
+            "Find how the allocation stayed active; Finance decides the correction through Payment Tracking."),
+    ALLOCATION_CURRENCY_MISMATCH(Severity.HIGH, RecordType.PAYMENT,
+            "An ACTIVE allocation applies a payment to an invoice or receivable in a different currency.",
+            Owner.FINANCE,
+            "Unallocate through Payment Tracking and re-apply in the invoice currency; investigate the cause."),
+    UNAPPLIED_CASH_AGED(Severity.MEDIUM, RecordType.PAYMENT,
+            "A POSTED payment still has unapplied (on-account) cash longer than the configured age - the "
+                    + "customer's invoices look more overdue than they are.",
+            Owner.FINANCE,
+            "Apply the cash to the customer's open invoices, or contact the customer about its purpose."),
+    REVERSAL_PENDING_TOO_LONG(Severity.MEDIUM, RecordType.PAYMENT,
+            "A payment reversal is awaiting approval longer than the configured time - the payment still counts "
+                    + "as received.",
+            Owner.FINANCE,
+            "Finance Manager approves or rejects the reversal (POST /api/v1/payments/{id}/reversal/approve|reject).");
 
     public enum Severity { LOW, MEDIUM, HIGH, CRITICAL }
 
-    public enum RecordType { INVOICE, BILLING_OCCURRENCE, BILLING_SNAPSHOT, AUTOMATIC_BILLING_RUN, RECEIVABLE }
+    public enum RecordType { INVOICE, BILLING_OCCURRENCE, BILLING_SNAPSHOT, AUTOMATIC_BILLING_RUN, RECEIVABLE, PAYMENT }
 
     /** Default owner role (see the ownership table of the procedures document). */
     public enum Owner { FINANCE, AR_SUPPORT, AR_ENGINEERING }
