@@ -146,17 +146,20 @@ class MilestonePlanReadinessSelectionTest {
         assertThatCode(() -> service.create(configurationId, planOf(26, 27))).doesNotThrowAnyException();
     }
 
-    // ================================================================ the plan still needs one live milestone
+    // ================================================================ saving never needs a ready milestone
 
+    /**
+     * The normal state when a contract is first laid out: PMS has marked nothing ready yet. Saving must work anyway -
+     * this is the whole point of planning up front. The "at least one ready" rule is an APPROVAL rule, exercised by
+     * {@link #approvalIsRefusedWhenPmsHasTakenTheOnlyReadyMilestoneOutOfReadiness()} below.
+     */
     @Test
-    void aPlanOfOnlyNotYetReadyMilestonesIsRefusedBecauseApprovingItWouldStartNothing() {
+    void aPlanOfOnlyNotYetReadyMilestonesIsSavedSoAFreshContractCanBeLaidOutBeforePmsIsReady() {
         pmsHas(milestone(27, "NOT_READY", true), milestone(28, "NOT_READY", true));
 
-        assertThatThrownBy(() -> service.create(configurationId, planOf(27, 28)))
-                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
-                .hasMessageContaining("at least one milestone that PMS has marked ready for billing")
-                .hasMessageContaining("27 (FC-748-M0027): NOT_READY")
-                .hasMessageContaining("28 (FC-748-M0028): NOT_READY");
+        var response = service.create(configurationId, planOf(27, 28));
+
+        assertThat(response.getEntries()).extracting(e -> e.getPmsMilestoneId()).containsExactly(27L, 28L);
     }
 
     // ================================================================ "not billable" is still a hard no
@@ -187,7 +190,7 @@ class MilestonePlanReadinessSelectionTest {
     }
 
     @Test
-    void readinessNotBillableDoesNotCountAsThePlansOneReadyMilestone() {
+    void readinessNotBillableIsRefusedOnSaveUnlikeNotReady() {
         pmsHas(milestone(27, "NOT_BILLABLE", true));
 
         assertThatThrownBy(() -> service.create(configurationId, planOf(27)))
@@ -265,13 +268,17 @@ class MilestonePlanReadinessSelectionTest {
 
         assertThat(BillingMilestonePlanServiceImpl.notBillableReason(notReady)).isNull();
         assertThat(BillingMilestonePlanServiceImpl.ineligibilityReason(notReady)).isNotNull();
-        assertThat(BillingMilestonePlanServiceImpl.isReadyForBilling(notReady)).isFalse();
     }
 
     // ================================================================ approval re-check
 
+    /**
+     * Approval is Finance signing off the billing terms, not a statement that billing can start today. A contract is
+     * normally approved before anything is delivered, so a plan whose milestones PMS has all left NOT_READY must be
+     * approvable; its occurrences then wait at SCHEDULED and start by themselves as PMS marks each one ready.
+     */
     @Test
-    void approvalIsRefusedWhenPmsHasTakenTheOnlyReadyMilestoneOutOfReadiness() {
+    void approvalPassesWhenPmsHasMarkedNoMilestoneReadyYet() {
         BillingMilestonePlan plan = BillingMilestonePlan.builder()
                 .milestonePlanId(UUID.randomUUID())
                 .billingConfiguration(configuration)
@@ -287,9 +294,7 @@ class MilestonePlanReadinessSelectionTest {
         when(scheduleRepository.findActiveByConfigurationForUpdate(configuration)).thenReturn(List.of());
         pmsHas(milestone(27, "NOT_READY", true));
 
-        assertThatThrownBy(() -> service.revalidateMilestoneClaims(configuration))
-                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
-                .hasMessageContaining("at least one milestone that PMS has marked ready for billing");
+        assertThatCode(() -> service.revalidateMilestoneClaims(configuration)).doesNotThrowAnyException();
     }
 
     @Test

@@ -280,6 +280,16 @@ PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 -- that deploys the code - otherwise writing the new status fails. That is the
 -- intended trade-off: a loud failure at deploy time instead of a silent one in
 -- production.
+--
+-- THIS ALREADY HAPPENED. InvoiceStatus gained SENT (sending is now recorded on
+-- the invoice as well as on invoice_delivery, in one transaction) and this step
+-- was missed, which left deliveries stuck PENDING after the email had reached
+-- the client. Migration V26__invoice_status_check_allows_sent.sql drops and
+-- re-adds the constraint with SENT in the list.
+--
+-- PART E above is left as it was, because it is the correct guard for a
+-- database at the schema version this script was written for; V26 then widens
+-- it. Do not run PART E on its own against a current database.
 
 
 -- =====================================================================

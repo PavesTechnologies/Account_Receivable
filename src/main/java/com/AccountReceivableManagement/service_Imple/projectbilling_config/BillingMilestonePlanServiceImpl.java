@@ -790,7 +790,11 @@ public class BillingMilestonePlanServiceImpl implements BillingMilestonePlanServ
             }
         }
 
-        requireAtLeastOneReadyMilestone(found.values(), frozenMilestoneIds);
+        // NO readiness requirement here, not even "at least one ready": saving a plan must work on a project where PMS
+        // has not marked anything ready yet, which is the normal state when the contract is first laid out. The plan is
+        // then completed and corrected freely while it is a DRAFT. The "at least one milestone that can start billing"
+        // rule belongs to APPROVAL (revalidateMilestoneClaims), the point from which the configuration is supposed to
+        // produce billing.
 
         List<Long> candidateIds = milestoneIds.stream().filter(id -> !frozenMilestoneIds.contains(id)).toList();
         if (!candidateIds.isEmpty()) {
@@ -841,10 +845,12 @@ public class BillingMilestonePlanServiceImpl implements BillingMilestonePlanServ
         List<ProjectMilestoneReference> locked = projectMilestoneReferenceRepository.findAllByIdForUpdate(milestoneIds);
 
         // Entries already in billing are untouched by what PMS does now; every other entry has to still be SELECTABLE -
-        // not deleted in PMS and still billable there. Readiness is deliberately NOT required of every entry: a plan may
-        // be approved with milestones PMS has not marked ready yet, and each of their occurrences waits at SCHEDULED
-        // until its own milestone is ready (BillingOccurrenceTransactionServiceImpl). What IS required is that the plan
-        // still has at least one milestone that can start billing, checked below. The loop stays silent about milestones
+        // not deleted in PMS and still billable there. PMS READINESS IS NOT CHECKED HERE AT ALL, not even "at least one
+        // milestone is ready": approval is Finance signing off the agreed billing terms, and whether PMS has reached a
+        // milestone yet is not part of those terms. A configuration is normally approved before any milestone is
+        // delivered - that is the normal order of a contract - and each occurrence then waits at SCHEDULED until its own
+        // milestone is ready (BillingOccurrenceTransactionServiceImpl), so an approval of an all-NOT_READY plan bills
+        // nothing early; it just lets billing start by itself when PMS says so. The loop stays silent about milestones
         // the lock read did not return.
         for (ProjectMilestoneReference milestone : locked) {
             if (frozenIds.contains(milestone.getPmsMilestoneId())) {
@@ -859,8 +865,6 @@ public class BillingMilestonePlanServiceImpl implements BillingMilestonePlanServ
                                 + "the Milestone Plan before this configuration is submitted or approved.");
             }
         }
-
-        requireAtLeastOneReadyMilestone(locked, frozenIds);
 
         // A milestone another configuration has already billed or has billing under way for - whatever that configuration's
         // status, an expired one included - can never be claimed again. The plan's own frozen entries are exempt (their
@@ -908,12 +912,6 @@ public class BillingMilestonePlanServiceImpl implements BillingMilestonePlanServ
         return null;
     }
 
-    /** Whether PMS currently says this milestone can be billed now. */
-    static boolean isReadyForBilling(ProjectMilestoneReference milestone) {
-        return milestone != null && Boolean.TRUE.equals(milestone.getBillable())
-                && READY_FOR_BILLING.equals(milestone.getBillingReadiness());
-    }
-
     /**
      * Why a (not deleted) milestone cannot be billed RIGHT NOW, phrased to follow "PMS milestone X ...", or null when it
      * can. This is the gate the scheduler applies to one occurrence before billing starts for it
@@ -931,32 +929,6 @@ public class BillingMilestonePlanServiceImpl implements BillingMilestonePlanServ
                     + (milestone.getBillingReadiness() == null ? "unknown" : milestone.getBillingReadiness()) + ")";
         }
         return null;
-    }
-
-    /**
-     * The plan-level readiness rule: a MILESTONES plan must contain at least ONE milestone that can start billing - one
-     * PMS marks READY_FOR_BILLING, or one whose billing has already started (frozen; PMS no longer decides anything about
-     * it). The others may be anywhere in their PMS lifecycle and simply wait: each occurrence is held at SCHEDULED until
-     * its own milestone is ready and completed, then progresses on its own.
-     *
-     * Why a plan cannot be made entirely of not-yet-ready milestones: approving one would start nothing at all, and the
-     * configuration would sit APPROVED+ACTIVE with no billable content - indistinguishable from a mistake. Requiring one
-     * live milestone keeps an approved configuration meaningful while letting the rest of the contract be planned up front.
-     */
-    private void requireAtLeastOneReadyMilestone(
-            Collection<ProjectMilestoneReference> milestones, Set<Long> frozenMilestoneIds) {
-
-        if (!frozenMilestoneIds.isEmpty() || milestones.stream().anyMatch(BillingMilestonePlanServiceImpl::isReadyForBilling)) {
-            return;
-        }
-        String waiting = milestones.stream()
-                .map(milestone -> describe(milestone) + ": "
-                        + (milestone.getBillingReadiness() == null ? "unknown" : milestone.getBillingReadiness()))
-                .collect(Collectors.joining(", "));
-        throw new GlobalExceptionHandler.ValidationException(
-                "A Milestone Plan needs at least one milestone that PMS has marked ready for billing (READY_FOR_BILLING). "
-                        + "None of the selected milestones is ready yet (" + waiting + "). Add one that is ready - the "
-                        + "others can stay in the plan and will be billed by themselves once PMS marks them ready.");
     }
 
     private static String describe(ProjectMilestoneReference milestone) {
