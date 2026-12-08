@@ -350,7 +350,11 @@ class OperationsMonitoringAndReconciliationTest {
 
         Map<ReconciliationCheck, CheckResult> checks = report.checks().stream()
                 .collect(Collectors.toMap(CheckResult::check, Function.identity()));
-        assertDetected(checks, ReconciliationCheck.RECEIVABLE_BALANCE_UNEXPECTED, receivableIdOf(sent));
+        // Phase 7: a balance lowered without a payment is a balance-vs-allocations and status discrepancy; the
+        // balance itself is still possible (between 0 and the invoice amount), so not RECEIVABLE_BALANCE_UNEXPECTED.
+        assertDetected(checks, ReconciliationCheck.RECEIVABLE_BALANCE_VS_ALLOCATIONS, receivableIdOf(sent));
+        assertDetected(checks, ReconciliationCheck.RECEIVABLE_STATUS_INCONSISTENT, receivableIdOf(sent));
+        assertThat(checks.get(ReconciliationCheck.RECEIVABLE_BALANCE_UNEXPECTED).findingCount()).isZero();
         assertDetected(checks, ReconciliationCheck.RECEIVABLE_AMOUNT_MISMATCH, receivableIdOf(sent));
         assertDetected(checks, ReconciliationCheck.SENT_WITHOUT_RECEIVABLE, ready.getInvoiceId());
         assertDetected(checks, ReconciliationCheck.READY_TO_SEND_WITHOUT_DOCUMENT, sent.getInvoiceId());
@@ -390,7 +394,7 @@ class OperationsMonitoringAndReconciliationTest {
             assertThat(check.businessImpact()).isNotBlank();
             assertThat(check.correctiveAction()).isNotBlank();
         });
-        CheckResult balance = checks.get(ReconciliationCheck.RECEIVABLE_BALANCE_UNEXPECTED);
+        CheckResult balance = checks.get(ReconciliationCheck.RECEIVABLE_BALANCE_VS_ALLOCATIONS);
         assertThat(balance.findings()).singleElement().satisfies(finding -> {
             assertThat(finding.reference()).isEqualTo(sent.getInvoiceNumber());
             assertThat(finding.relatedId()).isEqualTo(sent.getInvoiceId());

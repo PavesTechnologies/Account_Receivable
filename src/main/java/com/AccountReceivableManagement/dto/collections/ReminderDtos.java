@@ -141,6 +141,44 @@ public final class ReminderDtos {
                                  String resolutionNote) {
     }
 
+    // ------------------------------------------------------------------ calendar
+
+    /**
+     * One reminder placed on the calendar by its {@code scheduledDate} (reminders are scheduled by date; there is no
+     * time of day). {@code outstandingAmount}/{@code currency}: the invoice's current balance from its receivable
+     * (Payment Tracking); {@code outstandingAtSend}: the balance quoted in the email, once sent. {@code recipient}
+     * is only known once a send was attempted. {@code status} SENT means accepted by the mail provider
+     * ({@code deliveryStatus} stays UNKNOWN). {@code escalationId}/{@code escalationStatus}: the invoice's open
+     * escalation; {@code promiseToPayStatus}: its open commitment's derived status. {@code paused}: a PENDING/FAILED
+     * reminder held back by an active commitment (policy "pause while commitment active"); sending it then needs an
+     * override reason ({@code sendRequiresOverride}). The {@code can*} flags reflect the reminder's state only; the
+     * action endpoints re-check permissions and eligibility.
+     */
+    public record CalendarItem(UUID reminderId, UUID invoiceId, String invoiceNumber, UUID customerId,
+                               String customerName, String recipient, BigDecimal outstandingAmount,
+                               BigDecimal outstandingAtSend, String currency, LocalDate scheduledDate,
+                               LocalDate dueDate, LocalDateTime sentAt, LocalDateTime lastAttemptAt,
+                               ReminderEnums.ReminderStatus status, String deliveryStatus,
+                               ReminderEnums.ReminderStage stage, ReminderEnums.ReminderTrigger trigger,
+                               Integer offsetDays, int attempts, int maxAttempts, String failureReason,
+                               ReminderEnums.IneligibleReason skipReason, LocalDateTime cancelledAt,
+                               String cancelReason, UUID escalationId, ReminderEnums.EscalationStatus escalationStatus,
+                               PromiseStatus promiseToPayStatus, LocalDate promiseNextDate, boolean paused,
+                               ReminderEnums.IneligibleReason pauseReason, boolean canReschedule, boolean canCancel,
+                               boolean canSend, boolean sendRequiresOverride) {
+    }
+
+    /**
+     * Counts for the reminders scheduled in [{@code startDate}, {@code endDate}] (same semantics as the calendar),
+     * each reminder counted once by its persisted status. {@code scheduled} = PENDING; {@code sent} = accepted by
+     * the mail provider; {@code simulated} = local-demo only; {@code paused} = the PENDING/FAILED ones currently held
+     * by an active commitment (a subset of scheduled + failed); {@code escalated} = escalations raised in the range.
+     */
+    public record CalendarSummary(LocalDate startDate, LocalDate endDate, UUID customerId, long total,
+                                  long scheduled, long sending, long sent, long simulated, long failed, long skipped,
+                                  long cancelled, long paused, long escalated) {
+    }
+
     // ------------------------------------------------------------------ dashboard / scheduler
 
     public record Summary(LocalDate asOfDate, boolean automaticEnabled, long outstandingInvoices,

@@ -63,6 +63,21 @@ public class OperationsMonitoringProperties {
         @Min(1)
         @Max(1000)
         private int maxFindingsPerCheck = 100;
+
+        /**
+         * UNAPPLIED_CASH_AGED: days after posting from which a payment's
+         * remaining unapplied cash is reported. A reporting cut-off, not an SLA.
+         */
+        @Min(1)
+        @Max(3650)
+        private int unappliedCashAgeDays = 30;
+
+        /**
+         * REVERSAL_PENDING_TOO_LONG: how long a reversal may await approval
+         * before it is reported. A reporting cut-off, not an SLA.
+         */
+        @NotNull
+        private java.time.Duration reversalPendingThreshold = java.time.Duration.ofDays(3);
     }
 
     /**
