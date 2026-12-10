@@ -72,6 +72,47 @@ public class BillingSnapshotMapper {
                 .build();
     }
 
+    /**
+     * One snapshot of a list that is already scoped to a single Billing Configuration, so every
+     * configuration-level field would be the same string repeated on every row: the project and client, the
+     * billing type, currency, payment term, billing frequency and tax region (ids and names alike). They are
+     * left out here, and the caller does not need to read the configuration at all to build the list.
+     *
+     * <p>Kept, because they are the snapshot's own and can legitimately differ between rows of one
+     * configuration: {@code billingConfigurationId} (the link back), the period, batch, totals, status, the
+     * line items, and the tax jurisdiction codes frozen at acquisition - a configuration whose tax region
+     * changed between two acquisitions has two different values here, and collapsing them would hide that.</p>
+     *
+     * <p>Clients that need the configuration's display names read them from the billing configuration
+     * endpoint, once, instead of once per snapshot.</p>
+     */
+    public BillingSnapshotResponseDto toSummaryResponse(BillingSnapshot snapshot) {
+
+        return BillingSnapshotResponseDto.builder()
+                .snapshotId(snapshot.getId())
+                .acquisitionStatus("READY")
+                .snapshotNumber(snapshot.getSnapshotNumber())
+                .billingConfigurationId(snapshot.getBillingConfigurationId())
+                .sourceTaxJurisdictionCode(snapshot.getSourceTaxJurisdictionCode())
+                .destinationTaxJurisdictionCode(snapshot.getDestinationTaxJurisdictionCode())
+                .billingPeriodStart(snapshot.getBillingPeriodStart())
+                .billingPeriodEnd(snapshot.getBillingPeriodEnd())
+                .batchSequence(snapshot.getBatchSequence() != null ? snapshot.getBatchSequence() : 1)
+                .subtotal(snapshot.getSubtotal())
+                .expenseAmount(snapshot.getExpenseAmount())
+                .totalAmount(snapshot.getTotalAmount())
+                .status(snapshot.getStatus())
+                .timesheets(snapshot.getItems().stream()
+                        .filter(item -> item.getItemType() != BillingItemType.EXPENSE)
+                        .map(this::toTimesheetLineItemDto)
+                        .collect(Collectors.toList()))
+                .expenses(snapshot.getItems().stream()
+                        .filter(item -> item.getItemType() == BillingItemType.EXPENSE)
+                        .map(item -> toExpenseLineItemDto(item, snapshot.getCurrencyCode()))
+                        .collect(Collectors.toList()))
+                .build();
+    }
+
     private ExpenseLineItemDto toExpenseLineItemDto(BillingSnapshotItem item, String snapshotCurrency) {
         // Everything here is read back from what was persisted at acquisition - amounts are never
         // recalculated or reconverted while mapping. Unreadable metadata only costs the optional

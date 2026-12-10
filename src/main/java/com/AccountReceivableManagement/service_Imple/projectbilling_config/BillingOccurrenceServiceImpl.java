@@ -1056,6 +1056,56 @@ public class BillingOccurrenceServiceImpl {
     }
 
     /**
+     * True when re-anchoring a schedule from {@code currentAnchor} to {@code newAnchor} leaves every existing
+     * period boundary where it is - that is, when {@code currentAnchor} is still the start of a period in the
+     * schedule the new anchor produces.
+     *
+     * <p>Effective From is the anchor of the whole T&amp;M billing calendar
+     * ({@link #resolveTimeAndMaterialBillingPeriods}), so moving it normally shifts every period: a weekly
+     * configuration anchored on 3 Dec bills 3-9 Dec, and the same one anchored on 1 Dec bills 1-7 Dec. Once a
+     * period has been acquired, that shift produces overlapping periods and a second invoice for days already
+     * billed. Moving the anchor back by a whole number of periods (3 Dec to 26 Nov, weekly) does not: it only
+     * adds earlier periods ahead of the ones that exist.</p>
+     *
+     * <p>Decided by walking the schedule rather than by date arithmetic, so the month-end and fixed-day rules
+     * of {@link #calculatePeriodEndDate(LocalDate, LocalDate, BillingFrequencyMaster)} apply here unchanged
+     * instead of being restated - and cannot drift from them.</p>
+     *
+     * @return false for a null anchor or frequency, or an anchor moved later: neither can be shown to be safe
+     */
+    public boolean preservesPeriodBoundaries(LocalDate currentAnchor,
+                                             LocalDate newAnchor,
+                                             BillingFrequencyMaster frequency) {
+
+        if (currentAnchor == null || newAnchor == null) {
+            return false;
+        }
+        if (currentAnchor.isEqual(newAnchor)) {
+            return true;
+        }
+        if (newAnchor.isAfter(currentAnchor)) {
+            // The schedule would start later than a period that already exists: never safe.
+            return false;
+        }
+        if (frequency == null || isOneTimeFrequency(frequency)
+                || frequency.getDurationUnit() == null
+                || frequency.getDurationValue() == null || frequency.getDurationValue() <= 0) {
+            return false;
+        }
+
+        LocalDate periodStart = newAnchor;
+        while (periodStart.isBefore(currentAnchor)) {
+            LocalDate periodEnd = calculatePeriodEndDate(newAnchor, periodStart, frequency);
+            if (!periodEnd.isAfter(periodStart.minusDays(1))) {
+                // A frequency that does not advance would loop forever; treat it as not provably safe.
+                return false;
+            }
+            periodStart = periodEnd.plusDays(1);
+        }
+        return periodStart.isEqual(currentAnchor);
+    }
+
+    /**
      * Checks if a billing frequency is eligible for the given date range.
      * A frequency is eligible if at least one complete billing cycle fits within the range.
      * 

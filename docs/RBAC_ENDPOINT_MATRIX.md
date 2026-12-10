@@ -224,6 +224,7 @@ If a manager screen later breaks with 403 on a GET that is not listed here, add 
 | GET | `/api/billing-configurations/clients` | Client dropdown | **FE** | – |
 | GET | `/api/billing-configurations/projects/{clientId}` | Projects of a client | **BOTH** | – |
 | GET | `/api/billing-configurations/available-projects` | Projects without a configuration | **BOTH** | – |
+| GET | `/api/billing-configurations/{id}/audit` | Audit trail of the configuration and its child records (paged, newest first; optional `entityType` / `entityId` filters) | **BOTH** | – |
 
 ### 6.2 Fixed price – `/api/billing-fixed-price`
 
@@ -643,6 +644,12 @@ Use this to tick off coverage. Role is the value used in the sections above.
 | PUT | `/api/billing-configurations/{billingConfigurationId}/submit` | FE |
 | GET | `/api/billing-configurations/pending-approvals` | FM |
 | GET | `/api/billing-configurations/available-projects` | BOTH |
+
+**BillingConfigurationAuditController** (1)
+
+| Method | Endpoint | Role |
+|---|---|---|
+| GET | `/api/billing-configurations/{billingConfigurationId}/audit` | BOTH |
 
 **BillingDataAcquisitionController** (2)
 

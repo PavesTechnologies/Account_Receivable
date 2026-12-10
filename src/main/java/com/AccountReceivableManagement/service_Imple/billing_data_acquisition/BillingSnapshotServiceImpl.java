@@ -441,11 +441,10 @@ public class BillingSnapshotServiceImpl implements BillingSnapshotService {
                     List.of());
         }
 
-        // All of them share the one configuration, so its names are resolved once.
-        BillingConfigurationResponseDto configuration = resolveHistoricalConfiguration(billingConfigurationId);
-
+        // The list is already scoped to one configuration, so its fields are not repeated on every row and
+        // the configuration itself is not read at all: see BillingSnapshotMapper.toSummaryResponse.
         return ApiResponse.success("Billing Snapshots retrieved successfully.", snapshots.stream()
-                .map(snapshot -> billingSnapshotMapper.toResponse(snapshot, configuration))
+                .map(billingSnapshotMapper::toSummaryResponse)
                 .toList());
     }
 
