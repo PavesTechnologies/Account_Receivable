@@ -1560,6 +1560,25 @@ public class BillingOccurrenceServiceImpl {
             throw new GlobalExceptionHandler.ValidationException(
                     "Billing Occurrence " + billingScheduleId + " is inactive and cannot be billed.");
         }
+        /*
+         * Hard stop after manual deactivation, for every billing type.
+         *
+         * Deactivation (BillingConfigurationServiceImpl.deactivateBillingConfiguration) switches off only the
+         * SCHEDULED and TAX_PENDING occurrences; one already in TAX_CALCULATED keeps isActive = true, and the
+         * configuration stays APPROVED, so without this check that occurrence could still be invoiced and sent to
+         * the client after somebody stopped the billing setup. Milestone Plan already refused it
+         * (milestoneNotYetBillableReason); the rule now applies to Fixed Price, T&M and Retainer as well.
+         *
+         * The manuallyDeactivated flag is tested rather than billingStatus == INACTIVE because INACTIVE also means
+         * "approved but not started yet", and the stored status is only recalculated by a scheduler once a minute,
+         * so it can lag the calendar. The flag is set only by deactivation and never goes stale.
+         */
+        if (Boolean.TRUE.equals(configuration.getManuallyDeactivated())) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "Billing Configuration " + configuration.getBillingConfigurationId()
+                            + " has been deactivated, so Billing Occurrence " + billingScheduleId
+                            + " can no longer be billed.");
+        }
 
         BillingType billingType = configuration.getBillingType() == null ? null
                 : BillingConfigurationIntegrationImpl.toBillingTypeEnum(

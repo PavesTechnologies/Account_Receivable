@@ -2392,72 +2392,16 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         );
     }
 
+    /**
+     * The status this configuration should hold today. The rule itself lives in
+     * {@link BillingConfigurationStatusRule}, shared with {@link BillingConfigurationStatusScheduler} so that the
+     * value written at approval and the value the scheduler writes a minute later cannot disagree.
+     */
     private BillingConfigurationStatus calculateBillingStatus(
             BillingConfiguration configuration,
             LocalDate today) {
 
-        /*
-         * Only APPROVED configurations can become ACTIVE.
-         */
-        if (configuration.getApprovalStatus()
-                != ApprovalStatus.APPROVED) {
-
-            return BillingConfigurationStatus.INACTIVE;
-        }
-
-        /*
-         * Manually deactivated configurations must stay inactive.
-         * The scheduler also uses this method.
-         */
-        if (Boolean.TRUE.equals(
-                configuration.getManuallyDeactivated())) {
-
-            return BillingConfigurationStatus.INACTIVE;
-        }
-
-        /*
-         * Effective From is mandatory.
-         */
-        if (configuration.getEffectiveFrom() == null) {
-
-            return BillingConfigurationStatus.INACTIVE;
-        }
-
-        /*
-         * Billing period has not started yet.
-         */
-        if (today.isBefore(
-                configuration.getEffectiveFrom())) {
-
-            return BillingConfigurationStatus.INACTIVE;
-        }
-
-        /*
-         * Billing period has ended.
-         */
-        /*
-         * Project duration has ended.
-         */
-        if (configuration.getProject() != null
-                && configuration.getProject().getEndDate() != null
-                && today.isAfter(configuration.getProject().getEndDate())) {
-
-            return BillingConfigurationStatus.EXPIRED;
-        }
-
-        /*
-         * Billing period has ended.
-         */
-        if (configuration.getEffectiveTo() != null
-                && today.isAfter(configuration.getEffectiveTo())) {
-
-            return BillingConfigurationStatus.EXPIRED;
-        }
-
-        /*
-         * Configuration is within its effective period.
-         */
-        return BillingConfigurationStatus.ACTIVE;
+        return BillingConfigurationStatusRule.statusOn(configuration, today);
     }
 
     @Override

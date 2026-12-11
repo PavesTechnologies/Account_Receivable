@@ -15,6 +15,9 @@ import com.AccountReceivableManagement.cdc.service.ClientDataProcessor;
 import com.AccountReceivableManagement.cdc.service.MilestoneDataProcessor;
 import com.AccountReceivableManagement.cdc.service.ProjectDataProcessor;
 import com.AccountReceivableManagement.repo.projectbilling_config.BillingConfigurationRepository;
+import com.AccountReceivableManagement.repo.projectbilling_config.BillingScheduleRepository;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import com.AccountReceivableManagement.service_Imple.projectbilling_config.BillingConfigurationStatusScheduler;
 import com.AccountReceivableManagement.service_Imple.projectbilling_config.BillingOccurrenceServiceImpl;
 import com.AccountReceivableManagement.service_Imple.projectbilling_config.BillingOccurrenceStatusScheduler;
@@ -214,6 +217,9 @@ class LocalDemoBeanGatingTest {
                 .withBean(ProjectDataProcessor.class, () -> mock(ProjectDataProcessor.class))
                 .withBean(MilestoneDataProcessor.class, () -> mock(MilestoneDataProcessor.class))
                 .withBean(BillingConfigurationRepository.class, () -> mock(BillingConfigurationRepository.class))
+                // Collaborators of BillingConfigurationStatusScheduler's stranded-milestone alert.
+                .withBean(BillingScheduleRepository.class, () -> mock(BillingScheduleRepository.class))
+                .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
                 .withBean(BillingOccurrenceServiceImpl.class, () -> mock(BillingOccurrenceServiceImpl.class))
                 .withBean(JdbcTemplate.class, () -> mock(JdbcTemplate.class))
                 .withBean(DebeziumEngine.class, () -> mock(DebeziumEngine.class))
