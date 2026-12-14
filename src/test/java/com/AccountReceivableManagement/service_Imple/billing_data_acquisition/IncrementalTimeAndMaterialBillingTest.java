@@ -557,7 +557,11 @@ class IncrementalTimeAndMaterialBillingTest {
 
         assertThat(again.isSuccess()).isFalse();
         assertThat(again.getMessage()).contains("No new approved, billable timesheets")
-                .contains("1 approved timesheet(s) are already billed");
+                .contains("1 approved timesheet(s) are already claimed")
+                // Named, so whoever reads it can see what holds the day and whether it can be released.
+                .contains("by snapshot")
+                .contains("READY_FOR_TAX")
+                .contains("not invoiced - cancelling that snapshot releases them");
         assertThat(snapshotRepository.count()).isEqualTo(1);
         assertThat(allClaims()).containsExactly("TS-1");
     }

@@ -29,6 +29,7 @@ import com.AccountReceivableManagement.repo.projectbilling_config.BillingRecurri
 import com.AccountReceivableManagement.repo.projectbilling_config.BillingScheduleRepository;
 import com.AccountReceivableManagement.repo.tax_calculation.TaxCalculationRepository;
 import com.AccountReceivableManagement.service_interface.projectbilling_config.BillingOccurrenceTransactionService;
+import com.AccountReceivableManagement.util.TmRateCardRules;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -802,20 +803,15 @@ public class BillingOccurrenceServiceImpl {
      * "Time &amp; Material" spellings InvoiceServiceImpl recognises.
      */
     private boolean isTimeAndMaterial(BillingTypeMaster billingType) {
-        if (billingType == null || billingType.getBillingTypeName() == null) {
-            return false;
-        }
-        return TIME_AND_MATERIAL_BILLING_TYPE_NAMES.contains(
-                billingType.getBillingTypeName().trim().toLowerCase(Locale.ROOT));
+        return TmRateCardRules.isTimeAndMaterial(billingType);
     }
 
     /**
-     * Lower-case Time &amp; Material billing type names in use: "Timesheet Based"
-     * (the master name the rate card validation requires) and the
-     * "Time &amp; Material" spellings InvoiceServiceImpl recognises.
+     * Lower-case Time &amp; Material billing type names in use, kept here only as the name the
+     * repository queries and their tests already pass; {@link TmRateCardRules} owns the list.
      */
-    public static final Set<String> TIME_AND_MATERIAL_BILLING_TYPE_NAMES = Set.of(
-            "timesheet based", "time & material", "time and material", "time_material");
+    public static final Set<String> TIME_AND_MATERIAL_BILLING_TYPE_NAMES =
+            TmRateCardRules.TIME_AND_MATERIAL_BILLING_TYPE_NAMES;
 
     private boolean isOneTimeFrequency(BillingFrequencyMaster frequency) {
         return frequency.getBillingFrequencyName() != null

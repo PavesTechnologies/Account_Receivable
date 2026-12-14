@@ -46,9 +46,13 @@ public class BillingTMRateCardServiceImpl implements BillingTMRateCardService {
     private final BillingConfigurationRepository billingConfigurationRepository;
     private final RecordActionLockService recordActionLockService;
     private final BillingConfigurationAuditService billingConfigurationAuditService;
-    private final com.AccountReceivableManagement.repo.billing_data_acquisition.BillingSnapshotRepository
-            billingSnapshotRepository;
-    private final BillingOccurrenceServiceImpl billingOccurrenceService;
+    /**
+     * Keeps the Billing Snapshots in step with the window the rate cards impose on the configuration:
+     * cancels the ones that window leaves stale, and has the periods of the new window acquired when the
+     * rate card change is approved.
+     */
+    private final com.AccountReceivableManagement.service_Imple.billing_data_acquisition
+            .BillingConfigurationSnapshotResyncService snapshotResyncService;
 
     @Override
     public BillingTMRateCardResponseDto addRateCard(
@@ -204,7 +208,6 @@ public class BillingTMRateCardServiceImpl implements BillingTMRateCardService {
         // 2. Deactivate the card being edited. Its values are left untouched: that row is now history.
         rateCard.setIsActive(false);
         rateCard.setUpdatedAt(now);
-        billingTMRateCardRepository.save(rateCard);
 
         // 3. Create the replacement, active, carrying the new values.
         BillingTMRateCard replacement =
@@ -222,6 +225,13 @@ public class BillingTMRateCardServiceImpl implements BillingTMRateCardService {
                                 .createdAt(now)
                                 .updatedAt(now)
                                 .build());
+
+        /*
+         * The link from the old row to the new one, so a client that still holds the old id - a wizard
+         * whose rate card list predates this edit - is served its replacement instead of a 404.
+         */
+        rateCard.setSupersededByRateCardId(replacement.getRateCardId());
+        billingTMRateCardRepository.save(rateCard);
 
         // 4. Carry the active discount periods over to the replacement. They were just validated against the
         // new base rate and window, and a period left under a deactivated card would silently stop applying.
@@ -311,7 +321,24 @@ public class BillingTMRateCardServiceImpl implements BillingTMRateCardService {
     public void deleteRateCard(
             UUID rateCardId) {
 
-        BillingTMRateCard rateCard = findActiveRateCard(rateCardId);
+        /*
+         * Deliberately NOT findActiveRateCard: a delete must never follow the supersession chain. Editing a
+         * card replaces its row, so a client that has not refreshed its list holds an id that now names a
+         * dead row. Following the chain would turn "delete the card I am looking at" into "delete the card
+         * that replaced it" - and a caller that edits a card and then tidies up by deleting the ids it did
+         * not touch would destroy the replacement it had just created, leaving the configuration with no
+         * rate at all. The named row is already inactive in that case, so there is nothing left to do.
+         */
+        BillingTMRateCard rateCard = billingTMRateCardRepository.findById(rateCardId)
+                .orElseThrow(() -> new GlobalExceptionHandler.ResourceNotFoundException("Rate Card not found."));
+
+        if (Boolean.FALSE.equals(rateCard.getIsActive())) {
+            log.info("Rate card {} is already inactive ({}); delete ignored.", rateCardId,
+                    rateCard.getSupersededByRateCardId() != null
+                            ? "replaced by " + rateCard.getSupersededByRateCardId() + " in an earlier edit"
+                            : "already deleted");
+            return;
+        }
 
         BillingConfiguration configuration = lockOwningConfiguration(rateCard);
 
@@ -433,10 +460,19 @@ public class BillingTMRateCardServiceImpl implements BillingTMRateCardService {
             return;
         }
 
-        assertWidensWithoutShifting(configuration, previousFrom, previousTo, newFrom, newTo);
-
         configuration.setEffectiveFrom(newFrom);
         configuration.setEffectiveTo(newTo);
+
+        /*
+         * The window the rate cards impose re-cuts or drops billing periods that have already been acquired,
+         * exactly as editing the configuration's own dates does. Cancel the snapshots it leaves stale (which
+         * releases their claims on the underlying timesheets and expenses) and mark the configuration, so that
+         * approving this rate card change - any rate card change sends the configuration back for approval
+         * (touchConfiguration) - acquires the periods of the new window.
+         */
+        snapshotResyncService.cancelSnapshotsStaleAfterEffectiveDateChange(
+                configuration, previousFrom, previousTo);
+
         billingConfigurationRepository.save(configuration);
 
         log.info("Billing configuration {} window follows its T&M rate cards: {}..{} -> {}..{}",
@@ -453,67 +489,6 @@ public class BillingTMRateCardServiceImpl implements BillingTMRateCardService {
                         new FieldChange("effectiveTo", previousTo, newTo)));
     }
 
-    /**
-     * Widen, never shift: once a configuration has been acquired against, its window may only grow, and its
-     * Effective From may only move in a way that leaves the existing period boundaries where they are.
-     *
-     * <p>Effective From anchors the whole T&amp;M billing calendar, so moving it re-cuts every period. On a
-     * configuration that has already been billed that produces periods overlapping the ones already acquired -
-     * a weekly configuration moved from 3 Dec to 1 Dec bills 1-7 Dec beside the 3-9 Dec it already billed, and
-     * the days in common are only kept apart by the already-billed guard in
-     * {@code BillingAcquisitionValidator}, leaving two invoices for one week. Moving it back by a whole number
-     * of periods (3 Dec to 26 Nov, weekly) only adds earlier periods and is allowed.</p>
-     *
-     * <p>Before the first acquisition nothing is anchored to anything, so the window follows the rate cards
-     * freely. The check is on the configuration's own effective dates, not on the cards: a card may always be
-     * edited as long as the configuration's window does not have to shift to follow it.</p>
-     */
-    private void assertWidensWithoutShifting(BillingConfiguration configuration,
-                                             LocalDate previousFrom,
-                                             LocalDate previousTo,
-                                             LocalDate newFrom,
-                                             LocalDate newTo) {
-
-        UUID configurationId = configuration.getBillingConfigurationId();
-        if (!billingSnapshotRepository.existsByBillingConfigurationId(configurationId)) {
-            return;
-        }
-
-        if (!Objects.equals(previousFrom, newFrom)
-                && !billingOccurrenceService.preservesPeriodBoundaries(
-                        previousFrom, newFrom, configuration.getBillingFrequency())) {
-
-            throw new GlobalExceptionHandler.ValidationException(
-                    "This rate card would move the billing configuration's Effective From from "
-                            + describeDate(previousFrom) + " to " + describeDate(newFrom)
-                            + ", which re-cuts every billing period. This configuration has already been "
-                            + "acquired for billing, so the periods already billed would overlap the new ones. "
-                            + "Keep the rate card's start on " + describeDate(previousFrom)
-                            + ", or move it back by whole billing periods, or cancel the existing billing "
-                            + "snapshots first.");
-        }
-
-        if (!Objects.equals(previousTo, newTo) && narrows(previousTo, newTo)) {
-            throw new GlobalExceptionHandler.ValidationException(
-                    "This rate card would move the billing configuration's Effective To from "
-                            + describeDate(previousTo) + " to " + describeDate(newTo)
-                            + ", shortening a configuration that has already been acquired for billing. "
-                            + "Extend it instead, or cancel the existing billing snapshots first.");
-        }
-    }
-
-    /** True when the new end date closes the window earlier than before; a null end date is open-ended. */
-    private boolean narrows(LocalDate previousTo, LocalDate newTo) {
-        if (newTo == null) {
-            return false;
-        }
-        return previousTo == null || newTo.isBefore(previousTo);
-    }
-
-    private String describeDate(LocalDate date) {
-        return date != null ? date.toString() : "no date";
-    }
-
     private String describeCard(BillingTMRateCard card) {
         return " (" + (card.getRoleName() != null ? "role '" + card.getRoleName() + "', " : "")
                 + card.getRate() + " " + card.getRatePeriod() + ", "
@@ -522,12 +497,28 @@ public class BillingTMRateCardServiceImpl implements BillingTMRateCardService {
     }
 
     /** An already-deleted card is "not found", so a repeated delete or an edit of a deleted card changes nothing. */
+    /**
+     * The live card a rate card id means. Editing a card replaces its row, so the id a client holds stops
+     * being the live one as soon as an edit is saved; following the supersession chain lets a wizard that
+     * has not refreshed its list still act on the card it is showing, instead of being told it does not
+     * exist. A card that was deleted rather than replaced is still refused - and says so.
+     */
     private BillingTMRateCard findActiveRateCard(UUID rateCardId) {
-        return billingTMRateCardRepository.findById(rateCardId)
-                .filter(card -> !Boolean.FALSE.equals(card.getIsActive()))
+        BillingTMRateCard card = TmRateCardRules.current(rateCardId, billingTMRateCardRepository::findById)
                 .orElseThrow(() ->
                         new GlobalExceptionHandler.ResourceNotFoundException(
                                 "Rate Card not found."));
+
+        if (Boolean.FALSE.equals(card.getIsActive())) {
+            throw new GlobalExceptionHandler.ResourceNotFoundException(
+                    "This rate card has been deleted. Refresh the rate card list and try again.");
+        }
+        if (!card.getRateCardId().equals(rateCardId)) {
+            log.info("Rate card {} was replaced by {} in an earlier edit; the request was applied to the "
+                            + "replacement. The caller is holding a stale rate card id.",
+                    rateCardId, card.getRateCardId());
+        }
+        return card;
     }
 
     private BillingConfiguration lockConfiguration(UUID billingConfigurationId) {
@@ -638,11 +629,7 @@ public class BillingTMRateCardServiceImpl implements BillingTMRateCardService {
     private void validateBillingConfiguration(
             BillingConfiguration configuration) {
 
-        if (configuration.getBillingType() == null ||
-                !configuration.getBillingType()
-                        .getBillingTypeName()
-                        .trim()
-                        .equalsIgnoreCase("Timesheet Based")) {
+        if (!TmRateCardRules.isTimeAndMaterial(configuration.getBillingType())) {
 
             throw new GlobalExceptionHandler.ValidationException(
                     "Time & Material Rate Cards can only be created for Time & Material billing.");
