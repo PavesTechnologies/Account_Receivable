@@ -73,6 +73,8 @@ class BillingConfigurationServiceImplTest {
     @Mock private BillingAcquisitionRepository billingAcquisitionRepository;
     @Mock private FinancialActionAuthorizer financialActionAuthorizer;
     @Mock private AutomaticBillingRunRepository automaticBillingRunRepository;
+    @Mock private com.AccountReceivableManagement.service_Imple.billing_data_acquisition
+            .BillingConfigurationSnapshotResyncService snapshotResyncService;
 
     private static final Actor FINANCE_MANAGER = new Actor(20L, "finance.manager@example.com");
 
@@ -109,7 +111,8 @@ class BillingConfigurationServiceImplTest {
                 recordActionLockService,
                 snapshotRepository,
                 billingAcquisitionRepository,
-                automaticBillingRunRepository);
+                automaticBillingRunRepository,
+                snapshotResyncService);
 
         configurationId = UUID.randomUUID();
         draftConfiguration = BillingConfiguration.builder()
