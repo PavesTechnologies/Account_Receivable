@@ -99,6 +99,13 @@ public class BillingConfiguration {
     )
     private TaxRegionMaster taxRegion;
 
+    /**
+     * Project-level SAC selected at billing setup (GST/TDS compliance). Optional: when empty, GST determination falls
+     * back to the customer tax profile's default SAC, then the company GST registration's default SAC.
+     */
+    @Column(name = "sac_code", length = 10)
+    private String sacCode;
+
     @Column(name = "contract_value", precision = 19, scale = 2)
     private BigDecimal contractValue;
 

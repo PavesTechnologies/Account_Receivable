@@ -374,21 +374,33 @@ public class OperationsReportRepository {
     public void unexpectedReceivableBalances(Consumer<Object[]> sink) {
         stream("SELECT rc.receivableId, rc.invoiceNumber, rc.invoice.invoiceId, rc.invoiceAmount, "
                 + "rc.outstandingBalance, rc.status FROM Receivable rc "
-                + "WHERE rc.outstandingBalance > rc.invoiceAmount OR rc.outstandingBalance < 0",
+                // approved debit notes legitimately raise the balance above the invoice amount
+                + "WHERE rc.outstandingBalance > rc.invoiceAmount + (SELECT COALESCE(SUM(x.totalAmount), 0) "
+                + "FROM ReceivableAdjustment x WHERE x.receivableId = rc.receivableId "
+                + "AND x.adjustmentType = com.AccountReceivableManagement.entity_enums.receivable.ReceivableAdjustmentType.DEBIT_NOTE "
+                + "AND x.status = com.AccountReceivableManagement.entity_enums.receivable.ReceivableAdjustmentStatus.APPROVED) "
+                + "OR rc.outstandingBalance < 0",
                 Map.of(), sink);
     }
 
     // ================================================================ reconciliation: payments
 
     /**
-     * Every receivable with the sum of the ACTIVE allocations of POSTED
-     * payments (the rule of PaymentService.recompute). One grouped query.
+     * Every receivable with its settlement: the sum of the ACTIVE allocations of POSTED payments plus its ACTIVE
+     * customer TDS deductions (the rule of PaymentService.recompute). One grouped query.
      * [receivableId, invoiceNumber, invoiceId, invoiceAmount, outstandingBalance, status, postedAllocated]
      */
     public void receivableBalancesWithAllocations(Consumer<Object[]> sink) {
         stream("SELECT rc.receivableId, rc.invoiceNumber, i.invoiceId, rc.invoiceAmount, rc.outstandingBalance, "
                 + "rc.status, COALESCE(SUM(CASE WHEN a.status = :active AND p.status = :posted "
-                + "THEN a.amount ELSE 0 END), 0) "
+                + "THEN a.amount ELSE 0 END), 0) + (SELECT COALESCE(SUM(t.deductedAmount), 0) "
+                + "FROM CustomerTdsDeduction t WHERE t.receivableId = rc.receivableId "
+                + "AND t.status = com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.ACTIVE) "
+                + "+ (SELECT COALESCE(SUM(CASE WHEN x.adjustmentType = "
+                + "com.AccountReceivableManagement.entity_enums.receivable.ReceivableAdjustmentType.DEBIT_NOTE "
+                + "THEN -x.totalAmount ELSE x.totalAmount END), 0) FROM ReceivableAdjustment x "
+                + "WHERE x.receivableId = rc.receivableId "
+                + "AND x.status = com.AccountReceivableManagement.entity_enums.receivable.ReceivableAdjustmentStatus.APPROVED) "
                 + "FROM Receivable rc JOIN rc.invoice i "
                 + "LEFT JOIN PaymentAllocation a ON a.receivableId = rc.receivableId "
                 + "LEFT JOIN Payment p ON p.paymentId = a.paymentId "

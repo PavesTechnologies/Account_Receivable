@@ -1076,6 +1076,114 @@ Use this to tick off coverage. Role is the value used in the sections above.
 
 ---
 
+## 12. GST, TDS, LUT and receivable adjustments (enforced; added 2026-12)
+
+Every endpoint below carries its annotation **and** its service checks the financial action (overridable per environment through
+`ar.security.authorization.<action>-authorities`); approvals also enforce maker-checker (`FinancialActionAuthorizer.requireDifferentFromMaker`).
+No record lock is used (`–`): approval state, optimistic versions and row locks on the receivable / payment protect these records.
+
+| Financial action | Default roles | Meaning |
+|---|---|---|
+| `TAX_CONFIGURATION_MAINTENANCE` | FE, FM | create / correct TDS sections, GST registrations, SAC codes, GST rates, LUTs, customer tax profiles; upload their documents (saved PENDING_APPROVAL, used by nothing until approved) |
+| `TAX_CONFIGURATION_APPROVAL` | FM | approve / reject / deactivate tax configuration, verify LUTs (maker ≠ checker) |
+| `TDS_SETTLEMENT` | FE, FM | record customer TDS (with a payment allocation or TDS-only), attach evidence |
+| `TDS_REVERSAL` | FE, FM | reverse a TDS deduction (also happens with a payment reversal / unallocation) |
+| `TDS_RECONCILIATION` | FE, FM | Form 16A, Form 26AS / AIS import and confirmation, manual reconciliation status |
+| `GST_RETURN_PREPARATION` | FE, FM | open, prepare and validate GSTR-1 periods |
+| `GST_RETURN_FILING` | FM | record the filing ARN of a validated return |
+| `RECEIVABLE_ADJUSTMENT` | FE, FM | raise a credit note, debit note or write-off (PENDING_APPROVAL, no balance effect) |
+| `RECEIVABLE_ADJUSTMENT_APPROVAL` | FM | approve / reject / cancel credit notes, debit notes and write-offs (maker ≠ checker) |
+
+Payment allocation with TDS uses the existing `/api/v1/payments/{paymentId}/post` and `/allocations` endpoints (`PAYMENT_RECORDING`, unchanged).
+
+| Method | Path | Role | Financial action | Maker-checker |
+|---|---|---|---|---|
+| POST | `/api/v1/tax/tds-sections` | BOTH | TAX_CONFIGURATION_MAINTENANCE | saved PENDING_APPROVAL |
+| PUT | `/api/v1/tax/tds-sections/{id}` | BOTH | TAX_CONFIGURATION_MAINTENANCE | saved PENDING_APPROVAL |
+| GET | `/api/v1/tax/tds-sections` | BOTH | – | – |
+| GET | `/api/v1/tax/tds-sections/{id}` | BOTH | – | – |
+| POST | `/api/v1/tax/tds-sections/{id}/approve` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/tds-sections/{id}/reject` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/tds-sections/{id}/deactivate` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/gst-registrations` | BOTH | TAX_CONFIGURATION_MAINTENANCE | saved PENDING_APPROVAL |
+| PUT | `/api/v1/tax/gst-registrations/{id}` | BOTH | TAX_CONFIGURATION_MAINTENANCE | saved PENDING_APPROVAL |
+| GET | `/api/v1/tax/gst-registrations` | BOTH | – | – |
+| POST | `/api/v1/tax/gst-registrations/{id}/approve` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/gst-registrations/{id}/reject` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/gst-registrations/{id}/deactivate` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/sac-codes` | BOTH | TAX_CONFIGURATION_MAINTENANCE | saved PENDING_APPROVAL |
+| GET | `/api/v1/tax/sac-codes` | BOTH | – | – |
+| POST | `/api/v1/tax/sac-codes/{id}/approve` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/sac-codes/{id}/reject` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/gst-rates` | BOTH | TAX_CONFIGURATION_MAINTENANCE | saved PENDING_APPROVAL |
+| PUT | `/api/v1/tax/gst-rates/{id}` | BOTH | TAX_CONFIGURATION_MAINTENANCE | saved PENDING_APPROVAL |
+| GET | `/api/v1/tax/gst-rates` | BOTH | – | – |
+| POST | `/api/v1/tax/gst-rates/{id}/approve` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/gst-rates/{id}/reject` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/gst-rates/{id}/deactivate` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/luts` | BOTH | TAX_CONFIGURATION_MAINTENANCE | saved PENDING_APPROVAL |
+| PUT | `/api/v1/tax/luts/{id}` | BOTH | TAX_CONFIGURATION_MAINTENANCE | saved PENDING_APPROVAL |
+| POST | `/api/v1/tax/luts/{id}/documents` | BOTH | TAX_CONFIGURATION_MAINTENANCE | saved PENDING_APPROVAL |
+| GET | `/api/v1/tax/luts` | BOTH | – | – |
+| GET | `/api/v1/tax/luts/{id}` | BOTH | – | – |
+| POST | `/api/v1/tax/luts/{id}/verification` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ verifier |
+| POST | `/api/v1/tax/luts/{id}/approve` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/luts/{id}/reject` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/luts/{id}/deactivate` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/customer-profiles` | BOTH | TAX_CONFIGURATION_MAINTENANCE | saved PENDING_APPROVAL |
+| PUT | `/api/v1/tax/customer-profiles/{id}` | BOTH | TAX_CONFIGURATION_MAINTENANCE | saved PENDING_APPROVAL |
+| POST | `/api/v1/tax/customer-profiles/{id}/documents` | BOTH | TAX_CONFIGURATION_MAINTENANCE | saved PENDING_APPROVAL |
+| GET | `/api/v1/tax/customer-profiles` | BOTH | – | – |
+| GET | `/api/v1/tax/customer-profiles/{id}` | BOTH | – | – |
+| POST | `/api/v1/tax/customer-profiles/{id}/approve` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/customer-profiles/{id}/reject` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/tax/customer-profiles/{id}/deactivate` | FM | TAX_CONFIGURATION_APPROVAL | maker ≠ checker |
+| GET | `/api/v1/tax/documents/{documentId}` | BOTH | – | – |
+| POST | `/api/v1/tds/deductions` | BOTH | TDS_SETTLEMENT | – |
+| GET | `/api/v1/tds/deductions` | BOTH | – | – |
+| GET | `/api/v1/tds/deductions/{id}` | BOTH | – | – |
+| GET | `/api/v1/tds/deductions/{id}/history` | BOTH | – | – |
+| POST | `/api/v1/tds/deductions/{id}/reversal` | BOTH | TDS_REVERSAL | – |
+| POST | `/api/v1/tds/deductions/{id}/documents` | BOTH | TDS_SETTLEMENT | – |
+| POST | `/api/v1/tds/deductions/{id}/reconciliation` | BOTH | TDS_RECONCILIATION | – |
+| GET | `/api/v1/tds/receivable-summary` | BOTH | – | – |
+| GET | `/api/v1/tds/invoices/{invoiceId}/settlement` | BOTH | – | – |
+| POST | `/api/v1/tds/certificates` | BOTH | TDS_RECONCILIATION | – |
+| POST | `/api/v1/tds/certificates/{id}/deductions` | BOTH | TDS_RECONCILIATION | – |
+| POST | `/api/v1/tds/certificates/{id}/documents` | BOTH | TDS_RECONCILIATION | – |
+| GET | `/api/v1/tds/certificates` | BOTH | – | – |
+| POST | `/api/v1/tds/form26as/imports` | BOTH | TDS_RECONCILIATION | – |
+| GET | `/api/v1/tds/form26as/imports` | BOTH | – | – |
+| GET | `/api/v1/tds/form26as/imports/{id}` | BOTH | – | – |
+| POST | `/api/v1/tds/form26as/imports/{id}/confirm` | BOTH | TDS_RECONCILIATION | – |
+| POST | `/api/v1/tds/form26as/imports/{id}/discard` | BOTH | TDS_RECONCILIATION | – |
+| GET | `/api/v1/tds/form26as/unmatched` | BOTH | – | – |
+| POST | `/api/v1/gst/preview` | BOTH | – | – |
+| POST | `/api/v1/gst/invoices/{invoiceId}/review` | BOTH | – | – |
+| GET | `/api/v1/gst/invoices/{invoiceId}/review` | BOTH | – | – |
+| GET | `/api/v1/gst/output-register` | BOTH | – | – |
+| GET | `/api/v1/gst/summary/customers` | BOTH | – | – |
+| GET | `/api/v1/gst/summary/sac` | BOTH | – | – |
+| GET | `/api/v1/gst/export-checks` | BOTH | – | – |
+| POST | `/api/v1/gst/returns` | BOTH | GST_RETURN_PREPARATION | – |
+| GET | `/api/v1/gst/returns` | BOTH | – | – |
+| GET | `/api/v1/gst/returns/{id}` | BOTH | – | – |
+| POST | `/api/v1/gst/returns/{id}/prepare` | BOTH | GST_RETURN_PREPARATION | – |
+| POST | `/api/v1/gst/returns/{id}/validate` | BOTH | GST_RETURN_PREPARATION | – |
+| POST | `/api/v1/gst/returns/{id}/filing` | FM | GST_RETURN_FILING | – |
+| POST | `/api/v1/receivable-adjustments` | BOTH | RECEIVABLE_ADJUSTMENT | saved PENDING_APPROVAL |
+| GET | `/api/v1/receivable-adjustments` | BOTH | – | – |
+| GET | `/api/v1/receivable-adjustments/{id}` | BOTH | – | – |
+| POST | `/api/v1/receivable-adjustments/{id}/approve` | FM | RECEIVABLE_ADJUSTMENT_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/receivable-adjustments/{id}/reject` | FM | RECEIVABLE_ADJUSTMENT_APPROVAL | maker ≠ checker |
+| POST | `/api/v1/receivable-adjustments/{id}/cancel` | FM | RECEIVABLE_ADJUSTMENT_APPROVAL | maker ≠ checker |
+
+**Verification (2026-12-14):** exercised over HTTP against the running application (local-demo profile, isolated MySQL 8.0.42):
+no token / tampered / expired / foreign-issuer / other-secret tokens → 401; a non-finance role → 403 on every listed area;
+Finance Executive → 403 on every FM endpoint tried; the maker approving their own record → 403; another Finance Manager → 200.
+
+---
+
 ## Appendix: how this was produced
 
 Every `@RestController` (48 classes) was scanned for class- and method-level mappings (205 endpoints; GET/POST/PUT/PATCH/DELETE all counted) and the result was diffed against this file, so each endpoint appears at least once. Approval, lock, delivery, and recovery behaviour was confirmed by reading `FinancialActionAuthorizer`, `FinancialAction`, `RecordActionLockServiceImpl`, `BillingConfigurationServiceImpl`, `InvoiceServiceImpl`, `InvoiceDeliveryServiceImpl`, and `SecurityConfig`. Role assignments for endpoints with no existing check are **proposals** based on your described workflow; the "Enforced today?" columns state what is real.

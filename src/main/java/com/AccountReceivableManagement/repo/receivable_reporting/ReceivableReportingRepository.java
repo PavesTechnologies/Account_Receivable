@@ -99,6 +99,82 @@ public class ReceivableReportingRepository {
     }
 
     /**
+     * Customer TDS settled per receivable as of {@code endExclusive}: deductions recorded before it and not reversed
+     * before it (the {@link #allocatedAsOf} rule applied to {@code CustomerTdsDeduction}). One grouped query.
+     */
+    public Map<UUID, BigDecimal> tdsSettledAsOf(LocalDateTime endExclusive, UUID clientId) {
+        String jpql = "select t.receivableId, sum(t.deductedAmount) from CustomerTdsDeduction t "
+                + "where t.recordedAt < :end and (t.reversedAt is null or t.reversedAt >= :end) "
+                + (clientId != null ? "and t.clientId = :clientId " : "")
+                + "group by t.receivableId";
+        TypedQuery<Object[]> query = em.createQuery(jpql, Object[].class).setParameter("end", endExclusive);
+        if (clientId != null) {
+            query.setParameter("clientId", clientId);
+        }
+        Map<UUID, BigDecimal> result = new HashMap<>();
+        for (Object[] row : query.getResultList()) {
+            result.put((UUID) row[0], (BigDecimal) row[1]);
+        }
+        return result;
+    }
+
+    /**
+     * Net balance reduction per receivable from APPROVED credit notes and write-offs minus debit notes, as of
+     * {@code endExclusive}: approved before it and not cancelled before it. Positive reduces, negative raises the
+     * balance. One grouped query.
+     */
+    public Map<UUID, BigDecimal> adjustmentReductionAsOf(LocalDateTime endExclusive, UUID clientId) {
+        String jpql = "select x.receivableId, sum(case when x.adjustmentType = :debit then -x.totalAmount "
+                + "else x.totalAmount end) from ReceivableAdjustment x "
+                + "where x.approvedAt is not null and x.approvedAt < :end "
+                + "and (x.cancelledAt is null or x.cancelledAt >= :end) "
+                + (clientId != null ? "and x.clientId = :clientId " : "")
+                + "group by x.receivableId";
+        TypedQuery<Object[]> query = em.createQuery(jpql, Object[].class).setParameter("end", endExclusive)
+                .setParameter("debit", com.AccountReceivableManagement.entity_enums.receivable.ReceivableAdjustmentType.DEBIT_NOTE);
+        if (clientId != null) {
+            query.setParameter("clientId", clientId);
+        }
+        Map<UUID, BigDecimal> result = new HashMap<>();
+        for (Object[] row : query.getResultList()) {
+            result.put((UUID) row[0], (BigDecimal) row[1]);
+        }
+        return result;
+    }
+
+    /** Every approved (possibly later cancelled) adjustment of a client, for the ledger. */
+    public List<com.AccountReceivableManagement.entity.receivable.ReceivableAdjustment> adjustmentsOfClient(UUID clientId) {
+        return em.createQuery("select x from ReceivableAdjustment x where x.clientId = :clientId and x.approvedAt is not null",
+                        com.AccountReceivableManagement.entity.receivable.ReceivableAdjustment.class)
+                .setParameter("clientId", clientId).getResultList();
+    }
+
+    /** Every customer TDS deduction (any status) of a client, for the ledger. */
+    public List<com.AccountReceivableManagement.entity.tax_compliance.CustomerTdsDeduction> tdsOfClient(UUID clientId) {
+        return em.createQuery("select t from CustomerTdsDeduction t where t.clientId = :clientId",
+                        com.AccountReceivableManagement.entity.tax_compliance.CustomerTdsDeduction.class)
+                .setParameter("clientId", clientId).getResultList();
+    }
+
+    /**
+     * The ACTIVE customer TDS deductions of the given receivables in the {@link #currentAllocationsWithPaymentDate}
+     * row shape: [receivableId, amount, recordedAt, deductionDate, tdsDeductionId].
+     */
+    public List<Object[]> currentTdsWithDeductionDate(java.util.Collection<UUID> receivableIds) {
+        List<Object[]> rows = new java.util.ArrayList<>();
+        List<UUID> ids = List.copyOf(receivableIds);
+        for (int from = 0; from < ids.size(); from += 500) {
+            rows.addAll(em.createQuery("select t.receivableId, t.deductedAmount, t.recordedAt, t.deductionDate, "
+                            + "t.tdsDeductionId from CustomerTdsDeduction t where t.receivableId in :ids "
+                            + "and t.status = :active", Object[].class)
+                    .setParameter("ids", ids.subList(from, Math.min(from + 500, ids.size())))
+                    .setParameter("active", com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.ACTIVE)
+                    .getResultList());
+        }
+        return rows;
+    }
+
+    /**
      * Latest customer payment date per receivable among the allocations in effect at {@code endExclusive} (the
      * {@link #allocatedAsOf} rule). One grouped query.
      */

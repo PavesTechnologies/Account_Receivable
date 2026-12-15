@@ -172,6 +172,18 @@ public class InvoiceServiceImpl implements InvoiceService {
         private final com.AccountReceivableManagement.service_Imple.projectbilling_config.BillingOccurrenceServiceImpl
                 billingOccurrenceService;
 
+        /**
+         * Invoice Review step of GST / TDS compliance; setter-injected (optional) so the existing constructors are
+         * unchanged. Absent, approval behaves exactly as before.
+         */
+        private com.AccountReceivableManagement.service_Imple.tax_compliance.InvoiceTaxReviewService invoiceTaxReviewService;
+
+        @Autowired(required = false)
+        public void setInvoiceTaxReviewService(
+                        com.AccountReceivableManagement.service_Imple.tax_compliance.InvoiceTaxReviewService service) {
+                this.invoiceTaxReviewService = service;
+        }
+
         public InvoiceServiceImpl(
                         InvoiceRepository invoiceRepository,
                         InvoiceApprovalHistoryRepository invoiceApprovalHistoryRepository,
@@ -2043,6 +2055,11 @@ public class InvoiceServiceImpl implements InvoiceService {
                 approver, "invoice");
 
         InvoiceStatus previousStatus = invoice.getStatus();
+
+        // GST / expected-TDS review frozen with the approval (refused if the invoice's GST is inconsistent).
+        if (invoiceTaxReviewService != null) {
+            invoiceTaxReviewService.freezeForApproval(invoiceId, approver);
+        }
 
         invoice.setStatus(InvoiceStatus.APPROVED);
 

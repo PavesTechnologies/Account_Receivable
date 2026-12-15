@@ -35,6 +35,10 @@ public class BillingConfigurationDraftRequestDto {
 
     private UUID taxRegionId;
 
+    /** Optional project-level SAC (4-8 digits) of an approved SAC in the tax master. */
+    @jakarta.validation.constraints.Pattern(regexp = "^[0-9]{4,8}$", message = "SAC must be 4 to 8 digits.")
+    private String sacCode;
+
     private PricingModel pricingModel;
 
     private InvoiceGenerationType invoiceGenerationType;

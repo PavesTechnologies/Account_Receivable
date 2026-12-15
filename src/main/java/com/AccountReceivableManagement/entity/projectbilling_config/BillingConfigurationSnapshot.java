@@ -107,6 +107,9 @@ public class BillingConfigurationSnapshot {
     @Column(name = "previous_product_description", length = 500)
     private String previousProductDescription;
 
+    @Column(name = "previous_sac_code", length = 10)
+    private String previousSacCode;
+
     @Column(name = "created_at", nullable = false)
     private LocalDateTime createdAt;
 

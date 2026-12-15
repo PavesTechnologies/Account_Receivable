@@ -66,7 +66,19 @@ public final class PaymentDtos {
             @Size(max = 100) String idempotencyKey) {
     }
 
-    public record AllocationLine(@NotNull UUID invoiceId, @NotNull @DecimalMin("0.01") BigDecimal amount) {
+    /**
+     * Settlement of one invoice from this payment: {@code amount} is bank/cash applied (consumes the payment's
+     * unapplied cash); optional {@code tds} is the customer's TDS deduction on the same invoice, recorded with it in
+     * the same transaction (it does not consume cash). {@code amount} may be 0 only when {@code tds} is given.
+     * Cash + TDS can never exceed the invoice's outstanding balance.
+     */
+    public record AllocationLine(@NotNull UUID invoiceId, @NotNull @DecimalMin("0.00") BigDecimal amount,
+                                 @Valid com.AccountReceivableManagement.dto.tax_compliance.TaxComplianceDtos.TdsLine tds) {
+
+        /** Cash-only line (the contract before TDS settlement). */
+        public AllocationLine(UUID invoiceId, BigDecimal amount) {
+            this(invoiceId, amount, null);
+        }
     }
 
     /** {@code idempotencyKey}: repeating the same request returns the earlier result instead of allocating again. */
@@ -123,7 +135,25 @@ public final class PaymentDtos {
                                 boolean approvalRequired, boolean reversalApprovalRequired,
                                 UUID incomingEmailId, List<IncomingEmailDtos.Attachment> clientReceipts,
                                 List<DocumentView> documents, List<AllocationView> allocations,
-                                List<ReversalView> reversals, List<EventView> history) {
+                                List<ReversalView> reversals, List<EventView> history,
+                                List<com.AccountReceivableManagement.dto.tax_compliance.TaxComplianceDtos.TdsDeductionView> tdsDeductions) {
+
+        /** Without TDS deductions (additive field; older callers). */
+        public PaymentDetail(PaymentSummary payment, LocalDate valueDate, String bankAccountReference,
+                             String payerName, String payerDetails, String remarks, String createdBy,
+                             String verifiedBy, LocalDateTime verifiedAt, String verificationRemarks,
+                             String approvedBy, LocalDateTime approvedAt, String approvalComment,
+                             String rejectedBy, LocalDateTime rejectedAt, String rejectionReason,
+                             String postedBy, LocalDateTime postedAt, LocalDateTime reversedAt,
+                             boolean approvalRequired, boolean reversalApprovalRequired,
+                             UUID incomingEmailId, List<IncomingEmailDtos.Attachment> clientReceipts,
+                             List<DocumentView> documents, List<AllocationView> allocations,
+                             List<ReversalView> reversals, List<EventView> history) {
+            this(payment, valueDate, bankAccountReference, payerName, payerDetails, remarks, createdBy, verifiedBy,
+                    verifiedAt, verificationRemarks, approvedBy, approvedAt, approvalComment, rejectedBy, rejectedAt,
+                    rejectionReason, postedBy, postedAt, reversedAt, approvalRequired, reversalApprovalRequired,
+                    incomingEmailId, clientReceipts, documents, allocations, reversals, history, List.of());
+        }
     }
 
     /** Unapplied cash of one currency over the whole query scope (every page). */
@@ -138,10 +168,23 @@ public final class PaymentDtos {
                                     List<UnappliedCurrencyTotal> totalsByCurrency) {
     }
 
+    /**
+     * {@code postedAllocatedAmount} is bank/cash only; {@code tdsSettledAmount} the ACTIVE customer TDS deductions;
+     * outstanding = invoice amount - posted cash - TDS (additive fields).
+     */
     public record InvoiceBalance(UUID invoiceId, String invoiceNumber, UUID clientId, String clientName,
                                  String currencyCode, BigDecimal invoiceAmount, BigDecimal postedAllocatedAmount,
                                  BigDecimal outstandingBalance, InvoicePaymentStatus paymentStatus,
-                                 List<AllocationView> allocations) {
+                                 List<AllocationView> allocations, BigDecimal tdsSettledAmount,
+                                 BigDecimal totalSettledAmount) {
+
+        public InvoiceBalance(UUID invoiceId, String invoiceNumber, UUID clientId, String clientName,
+                              String currencyCode, BigDecimal invoiceAmount, BigDecimal postedAllocatedAmount,
+                              BigDecimal outstandingBalance, InvoicePaymentStatus paymentStatus,
+                              List<AllocationView> allocations) {
+            this(invoiceId, invoiceNumber, clientId, clientName, currencyCode, invoiceAmount, postedAllocatedAmount,
+                    outstandingBalance, paymentStatus, allocations, BigDecimal.ZERO, postedAllocatedAmount);
+        }
     }
 
     public record EligibleInvoice(UUID invoiceId, String invoiceNumber, LocalDate invoiceDate, LocalDate dueDate,

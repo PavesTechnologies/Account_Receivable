@@ -79,6 +79,47 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
 
 //    private final BillingConfigurationService billingConfigurationService;
 
+    /**
+     * Optional GST determination (state-level place of supply, LUT, SAC rates). Setter-injected so every existing
+     * construction of this service keeps working; absent, or without GST context for the customer, the calculation
+     * behaves exactly as before.
+     */
+    private com.AccountReceivableManagement.service_Imple.tax_compliance.GstDeterminationService gstDeterminationService;
+
+    private com.AccountReceivableManagement.config.properties.TaxComplianceProperties taxComplianceProperties;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setGstDeterminationService(
+            com.AccountReceivableManagement.service_Imple.tax_compliance.GstDeterminationService gstDeterminationService,
+            com.AccountReceivableManagement.config.properties.TaxComplianceProperties taxComplianceProperties) {
+        this.gstDeterminationService = gstDeterminationService;
+        this.taxComplianceProperties = taxComplianceProperties;
+    }
+
+    /**
+     * GST determination for the customer, when the approved company registration and customer tax profile exist.
+     * It replaces the country-level jurisdiction comparison (and its temporary override) with the real intra/inter
+     * state decision, and supplies the SAC rates (zero under a valid LUT).
+     */
+    private Optional<com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination> gstDetermination(
+            UUID clientId, String projectSacCode) {
+        if (gstDeterminationService == null || taxComplianceProperties == null || clientId == null) {
+            return Optional.empty();
+        }
+        // The project-level SAC chosen at billing setup comes first; the service falls back to the defaults.
+        return gstDeterminationService.determine(clientId, java.time.LocalDate.now(), projectSacCode, null);
+    }
+
+    private BigDecimal effectiveRate(
+            TaxConfigurationComponent component,
+            Optional<com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination> gst) {
+        if (gst.isEmpty() || component.getTaxType() == null) {
+            return component.getTaxRate();
+        }
+        return gst.get().rateFor(component.getTaxType().getTaxTypeCode(), taxComplianceProperties)
+                .orElse(component.getTaxRate());
+    }
+
     @Override
     public TaxCalculationResponseDto calculateTax(
             UUID billingSnapshotId
@@ -151,8 +192,15 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
         /*
          * Determine transaction relationship.
          */
+        Optional<com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination> gst =
+                gstDetermination(snapshot.getClientId(),
+                        gstDeterminationService == null || snapshot.getBillingConfigurationId() == null ? null
+                        : billingConfigurationRepository.findById(snapshot.getBillingConfigurationId())
+                        .map(BillingConfiguration::getSacCode).orElse(null));
+
         TaxApplicabilityType transactionApplicability =
-                resolveApplicability(snapshot);
+                gst.map(com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination::applicability)
+                        .orElseGet(() -> resolveApplicability(snapshot));
 
         requireJurisdictionsWhenConfigurationNeedsThem(
                 configuration, transactionApplicability, "billing snapshot");
@@ -220,10 +268,13 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
                 continue;
             }
 
+            BigDecimal appliedRate =
+                    effectiveRate(configuredComponent, gst);
+
             BigDecimal taxAmount =
                     calculateComponent(
                             taxableAmount,
-                            configuredComponent.getTaxRate()
+                            appliedRate
                     );
 
             TaxCalculationComponent calculatedComponent =
@@ -245,8 +296,7 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
                                             .getTaxTypeName()
                             )
                             .appliedRate(
-                                    configuredComponent
-                                            .getTaxRate()
+                                    appliedRate
                             )
                             .taxAmount(taxAmount)
                             .applicabilityType(
@@ -480,7 +530,13 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
 
         TaxConfiguration taxConfiguration = configurations.get(0);
 
-        TaxApplicabilityType transactionApplicability = resolveApplicabilityForSchedule(schedule, configuration);
+        Optional<com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination> gst =
+                gstDetermination(configuration.getClient() != null ? configuration.getClient().getClientId() : null,
+                        configuration.getSacCode());
+
+        TaxApplicabilityType transactionApplicability = gst
+                .map(com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination::applicability)
+                .orElseGet(() -> resolveApplicabilityForSchedule(schedule, configuration));
 
         requireJurisdictionsWhenConfigurationNeedsThem(
                 taxConfiguration, transactionApplicability, "billing schedule");
@@ -544,10 +600,12 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
                 continue;
             }
 
+            BigDecimal appliedRate = effectiveRate(configuredComponent, gst);
+
             BigDecimal taxAmount =
                     calculateComponent(
                             taxableAmount,
-                            configuredComponent.getTaxRate()
+                            appliedRate
                     );
 
             TaxCalculationComponent calculatedComponent =
@@ -569,8 +627,7 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
                                             .getTaxTypeName()
                             )
                             .appliedRate(
-                                    configuredComponent
-                                            .getTaxRate()
+                                    appliedRate
                             )
                             .taxAmount(taxAmount)
                             .applicabilityType(

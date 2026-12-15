@@ -36,6 +36,27 @@ public interface PaymentAllocationRepository extends JpaRepository<PaymentAlloca
     BigDecimal sumPostedByReceivable(@Param("receivableId") UUID receivableId);
 
     /**
+     * What a receivable has been settled by customer TDS: ACTIVE {@code CustomerTdsDeduction}s. Together with
+     * {@link #sumPostedByReceivable} this is the invoice's total settlement (TDS is not cash and is never part of a
+     * payment's applied or unapplied amount).
+     */
+    @Query("SELECT COALESCE(SUM(t.deductedAmount), 0) FROM CustomerTdsDeduction t WHERE t.receivableId = :receivableId "
+            + "AND t.status = com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.ACTIVE")
+    BigDecimal sumActiveTdsByReceivable(@Param("receivableId") UUID receivableId);
+
+    /** APPROVED credit notes and write-offs of a receivable (they reduce what is owed). */
+    @Query("SELECT COALESCE(SUM(x.totalAmount), 0) FROM ReceivableAdjustment x WHERE x.receivableId = :receivableId "
+            + "AND x.status = com.AccountReceivableManagement.entity_enums.receivable.ReceivableAdjustmentStatus.APPROVED "
+            + "AND x.adjustmentType <> com.AccountReceivableManagement.entity_enums.receivable.ReceivableAdjustmentType.DEBIT_NOTE")
+    BigDecimal sumApprovedReductionsByReceivable(@Param("receivableId") UUID receivableId);
+
+    /** APPROVED debit notes of a receivable (they increase what is owed). */
+    @Query("SELECT COALESCE(SUM(x.totalAmount), 0) FROM ReceivableAdjustment x WHERE x.receivableId = :receivableId "
+            + "AND x.status = com.AccountReceivableManagement.entity_enums.receivable.ReceivableAdjustmentStatus.APPROVED "
+            + "AND x.adjustmentType = com.AccountReceivableManagement.entity_enums.receivable.ReceivableAdjustmentType.DEBIT_NOTE")
+    BigDecimal sumApprovedDebitNotesByReceivable(@Param("receivableId") UUID receivableId);
+
+    /**
      * The individual allocations behind {@link #sumPostedByReceivable} (same ACTIVE + POSTED rule), for
      * Promise-to-Pay attribution: rows of [receivableId, amount, allocatedAt, paymentDate, paymentAllocationId].
      */
@@ -45,4 +66,13 @@ public interface PaymentAllocationRepository extends JpaRepository<PaymentAlloca
             + "AND a.status = com.AccountReceivableManagement.entity_enums.payment.PaymentAllocationStatus.ACTIVE "
             + "AND p.status = com.AccountReceivableManagement.entity_enums.payment.PaymentStatus.POSTED")
     List<Object[]> findPostedByReceivables(@Param("receivableIds") java.util.Collection<UUID> receivableIds);
+
+    /**
+     * ACTIVE customer TDS deductions of these receivables in the {@link #findPostedByReceivables} row shape:
+     * [receivableId, deductedAmount, recordedAt, deductionDate, tdsDeductionId].
+     */
+    @Query("SELECT t.receivableId, t.deductedAmount, t.recordedAt, t.deductionDate, t.tdsDeductionId "
+            + "FROM CustomerTdsDeduction t WHERE t.receivableId IN :receivableIds "
+            + "AND t.status = com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.ACTIVE")
+    List<Object[]> findActiveTdsByReceivables(@Param("receivableIds") java.util.Collection<UUID> receivableIds);
 }

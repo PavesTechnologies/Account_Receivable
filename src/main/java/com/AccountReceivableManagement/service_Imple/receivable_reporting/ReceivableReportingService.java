@@ -103,11 +103,17 @@ public class ReceivableReportingService {
         List<ReceivableRow> rows = repository.receivables(end, f.customerId(), f.currency(), f.invoiceNumber(),
                 f.fromDate(), f.toDate(), f.invoiceStatus(), f.search());
         Map<UUID, BigDecimal> allocated = repository.allocatedAsOf(end, f.customerId());
+        Map<UUID, BigDecimal> tdsSettled = repository.tdsSettledAsOf(end, f.customerId());
+        Map<UUID, BigDecimal> adjusted = repository.adjustmentReductionAsOf(end, f.customerId());
         Map<UUID, LocalDate> lastPaid = repository.lastPaymentDateAsOf(end, f.customerId());
         List<ReceivableReportingDtos.AgingInvoice> lines = new ArrayList<>(rows.size());
         for (ReceivableRow r : rows) {
             BigDecimal paid = allocated.getOrDefault(r.receivableId(), BigDecimal.ZERO);
-            BigDecimal outstanding = r.invoiceAmount().subtract(paid);
+            BigDecimal tds = tdsSettled.getOrDefault(r.receivableId(), BigDecimal.ZERO);
+            // Valid customer TDS settles the invoice exactly like cash (PaymentService.recompute).
+            BigDecimal adjustment = adjusted.getOrDefault(r.receivableId(), BigDecimal.ZERO);
+            // Approved credit notes / write-offs reduce, debit notes raise what is owed (PaymentService.recompute).
+            BigDecimal outstanding = r.invoiceAmount().subtract(paid).subtract(tds).subtract(adjustment);
             if (outstanding.signum() < 0) {
                 // Payment Tracking refuses over-allocation; reaching this means the data is inconsistent.
                 log.error("[ReceivableReporting] invoice {} is over-allocated by {} on {}; reported as 0.",
@@ -121,9 +127,10 @@ public class ReceivableReportingService {
                     outstanding, open ? ReceivableAging.daysOverdue(r.dueDate(), f.asOfDate()) : 0,
                     open ? bucket : null, upper(r.currencyCode()), r.invoiceStatus(),
                     !open ? PaymentDtos.InvoicePaymentStatus.PAID
-                            : paid.signum() > 0 ? PaymentDtos.InvoicePaymentStatus.PARTIALLY_PAID
+                            : paid.add(tds).add(adjustment.max(BigDecimal.ZERO)).signum() > 0
+                            ? PaymentDtos.InvoicePaymentStatus.PARTIALLY_PAID
                             : PaymentDtos.InvoicePaymentStatus.OPEN,
-                    lastPaid.get(r.receivableId())));
+                    lastPaid.get(r.receivableId()), tds, adjustment));
         }
         return lines;
     }
@@ -261,7 +268,9 @@ public class ReceivableReportingService {
                     count(ofCurrency, PaymentDtos.InvoicePaymentStatus.PARTIALLY_PAID),
                     count(ofCurrency, PaymentDtos.InvoicePaymentStatus.PAID),
                     ofCurrency.stream().filter(l -> l.daysOverdue() > 0).count(),
-                    lastByCurrency.get(c)));
+                    lastByCurrency.get(c),
+                    sum(ofCurrency, ReceivableReportingDtos.AgingInvoice::tdsSettledAmount),
+                    sum(ofCurrency, ReceivableReportingDtos.AgingInvoice::adjustmentAmount)));
         }
         ReceivableRow latest = repository.receivables(LocalDateTime.now(clock).plusDays(1), customerId, null, null,
                         null, null, null, null).stream()
@@ -315,6 +324,41 @@ public class ReceivableReportingService {
                         nullToEmpty(a.unallocationReason()), a.amount(), BigDecimal.ZERO, upper(a.currencyCode()),
                         a.status().name(), a.unallocatedBy(),
                         a.paymentReversalId() != null ? reversalApprovers.get(a.paymentReversalId()) : null, allocationId));
+            }
+        }
+        for (com.AccountReceivableManagement.entity.tax_compliance.CustomerTdsDeduction t : repository.tdsOfClient(customerId)) {
+            String tdsId = "TDS-" + t.getTdsDeductionId();
+            String reference = "TDS u/s " + t.getSectionCode() + " (TAN " + t.getCustomerTan() + ")";
+            raw.add(new Raw(t.getRecordedAt(), 1, tdsId, LedgerTransactionType.TDS_DEDUCTED, t.getInvoiceId(),
+                    t.getInvoiceNumber(), t.getPaymentId(), reference, "Customer TDS settled on invoice "
+                    + t.getInvoiceNumber() + " (TDS receivable " + t.getFinancialYear() + " " + t.getQuarter() + ")",
+                    BigDecimal.ZERO, t.getDeductedAmount(), upper(t.getCurrencyCode()), t.getStatus().name(),
+                    t.getRecordedBy(), null, null));
+            if (t.getReversedAt() != null) {
+                raw.add(new Raw(t.getReversedAt(), 2, "TDSREV-" + t.getTdsDeductionId(), LedgerTransactionType.TDS_REVERSED,
+                        t.getInvoiceId(), t.getInvoiceNumber(), t.getPaymentId(), reference,
+                        "TDS reversed: " + nullToEmpty(t.getReversalReason()), t.getDeductedAmount(), BigDecimal.ZERO,
+                        upper(t.getCurrencyCode()), t.getStatus().name(), t.getReversedBy(), null, tdsId));
+            }
+        }
+        for (com.AccountReceivableManagement.entity.receivable.ReceivableAdjustment x : repository.adjustmentsOfClient(customerId)) {
+            String id = "ADJ-" + x.getReceivableAdjustmentId();
+            boolean debit = x.getAdjustmentType() == com.AccountReceivableManagement.entity_enums.receivable.ReceivableAdjustmentType.DEBIT_NOTE;
+            LedgerTransactionType type = switch (x.getAdjustmentType()) {
+                case CREDIT_NOTE -> LedgerTransactionType.CREDIT_NOTE;
+                case DEBIT_NOTE -> LedgerTransactionType.DEBIT_NOTE;
+                case WRITE_OFF -> LedgerTransactionType.WRITE_OFF;
+            };
+            raw.add(new Raw(x.getApprovedAt(), 1, id, type, x.getInvoiceId(), x.getInvoiceNumber(), null,
+                    x.getAdjustmentNumber(), x.getAdjustmentType() + " " + x.getAdjustmentNumber() + ": " + x.getReason(),
+                    debit ? x.getTotalAmount() : BigDecimal.ZERO, debit ? BigDecimal.ZERO : x.getTotalAmount(),
+                    upper(x.getCurrencyCode()), x.getStatus().name(), x.getCreatedBy(), x.getApprovedBy(), null));
+            if (x.getCancelledAt() != null) {
+                raw.add(new Raw(x.getCancelledAt(), 2, "ADJCAN-" + x.getReceivableAdjustmentId(),
+                        LedgerTransactionType.ADJUSTMENT_CANCELLED, x.getInvoiceId(), x.getInvoiceNumber(), null,
+                        x.getAdjustmentNumber(), "Cancelled: " + nullToEmpty(x.getCancellationReason()),
+                        debit ? BigDecimal.ZERO : x.getTotalAmount(), debit ? x.getTotalAmount() : BigDecimal.ZERO,
+                        upper(x.getCurrencyCode()), x.getStatus().name(), x.getCancelledBy(), null, id));
             }
         }
         raw.sort(Comparator.comparing(Raw::at).thenComparingInt(Raw::order).thenComparing(Raw::id));
@@ -375,23 +419,39 @@ public class ReceivableReportingService {
         List<ReceivableRow> rows = repository.receivables(end, customerId, currency, null, null, null, null, null);
         Map<UUID, BigDecimal> atStart = repository.allocatedAsOf(start, customerId);
         Map<UUID, BigDecimal> atEnd = repository.allocatedAsOf(end, customerId);
+        Map<UUID, BigDecimal> tdsAtStart = repository.tdsSettledAsOf(start, customerId);
+        Map<UUID, BigDecimal> tdsAtEnd = repository.tdsSettledAsOf(end, customerId);
+        Map<UUID, BigDecimal> adjAtStart = repository.adjustmentReductionAsOf(start, customerId);
+        Map<UUID, BigDecimal> adjAtEnd = repository.adjustmentReductionAsOf(end, customerId);
+        Map<UUID, BigDecimal> adjNow = repository.adjustmentReductionAsOf(today.plusDays(1).atStartOfDay(), customerId);
 
         Map<String, Totals> byCurrency = new TreeMap<>();
         List<ReceivableRow> settledCandidates = new ArrayList<>();
-        Map<UUID, BigDecimal> allocatedNow = repository.allocatedAsOf(today.plusDays(1).atStartOfDay(), customerId);
+        Map<UUID, BigDecimal> allocatedNow = new HashMap<>(repository.allocatedAsOf(today.plusDays(1).atStartOfDay(), customerId));
+        repository.tdsSettledAsOf(today.plusDays(1).atStartOfDay(), customerId)
+                .forEach((id, tds) -> allocatedNow.merge(id, tds, BigDecimal::add));
         for (ReceivableRow r : rows) {
             Totals t = byCurrency.computeIfAbsent(currencyKey(r), c -> new Totals());
             BigDecimal amount = r.invoiceAmount();
             BigDecimal allocatedStart = atStart.getOrDefault(r.receivableId(), BigDecimal.ZERO);
             BigDecimal allocatedEnd = atEnd.getOrDefault(r.receivableId(), BigDecimal.ZERO);
+            BigDecimal tdsStart = tdsAtStart.getOrDefault(r.receivableId(), BigDecimal.ZERO);
+            BigDecimal tdsEnd = tdsAtEnd.getOrDefault(r.receivableId(), BigDecimal.ZERO);
+            BigDecimal adjStart = adjAtStart.getOrDefault(r.receivableId(), BigDecimal.ZERO);
+            BigDecimal adjEnd = adjAtEnd.getOrDefault(r.receivableId(), BigDecimal.ZERO);
             if (r.receivableCreatedAt().isBefore(start)) {
-                t.opening = t.opening.add(amount.subtract(allocatedStart).max(BigDecimal.ZERO));
+                t.opening = t.opening.add(amount.subtract(allocatedStart).subtract(tdsStart).subtract(adjStart)
+                        .max(BigDecimal.ZERO));
             } else {
                 t.invoiced = t.invoiced.add(amount);
             }
-            t.closing = t.closing.add(amount.subtract(allocatedEnd).max(BigDecimal.ZERO));
+            t.closing = t.closing.add(amount.subtract(allocatedEnd).subtract(tdsEnd).subtract(adjEnd).max(BigDecimal.ZERO));
+            t.adjustmentsApplied = t.adjustmentsApplied.add(adjEnd.subtract(adjStart));
             t.applied = t.applied.add(allocatedEnd.subtract(allocatedStart));
-            if (amount.signum() > 0 && allocatedNow.getOrDefault(r.receivableId(), BigDecimal.ZERO).compareTo(amount) >= 0) {
+            t.tdsApplied = t.tdsApplied.add(tdsEnd.subtract(tdsStart));
+            // payable after adjustments: invoice + debit notes - credit notes / write-offs (approved, in effect now)
+            BigDecimal payable = amount.subtract(adjNow.getOrDefault(r.receivableId(), BigDecimal.ZERO));
+            if (payable.signum() > 0 && allocatedNow.getOrDefault(r.receivableId(), BigDecimal.ZERO).compareTo(payable) >= 0) {
                 settledCandidates.add(r);
             }
             if (r.dueDate() != null && !r.dueDate().isBefore(from) && !r.dueDate().isAfter(to)) {
@@ -399,7 +459,7 @@ public class ReceivableReportingService {
             }
         }
 
-        Map<UUID, LocalDate> settledOn = settlementDates(settledCandidates);
+        Map<UUID, LocalDate> settledOn = settlementDates(settledCandidates, adjNow);
         for (ReceivableRow r : rows) {
             LocalDate settled = settledOn.get(r.receivableId());
             if (settled == null) {
@@ -431,15 +491,19 @@ public class ReceivableReportingService {
     }
 
     /** Settlement date of each fully paid receivable: payment date of the payment whose allocation completed it. */
-    private Map<UUID, LocalDate> settlementDates(List<ReceivableRow> settled) {
+    private Map<UUID, LocalDate> settlementDates(List<ReceivableRow> settled, Map<UUID, BigDecimal> adjustments) {
         Map<UUID, BigDecimal> amounts = new HashMap<>();
-        settled.forEach(r -> amounts.put(r.receivableId(), r.invoiceAmount()));
+        settled.forEach(r -> amounts.put(r.receivableId(),
+                r.invoiceAmount().subtract(adjustments.getOrDefault(r.receivableId(), BigDecimal.ZERO))));
         Map<UUID, BigDecimal> running = new HashMap<>();
         Map<UUID, LocalDate> result = new HashMap<>();
         if (amounts.isEmpty()) {
             return result;
         }
-        for (Object[] a : repository.currentAllocationsWithPaymentDate(amounts.keySet())) {
+        List<Object[]> settlements = new ArrayList<>(repository.currentAllocationsWithPaymentDate(amounts.keySet()));
+        settlements.addAll(repository.currentTdsWithDeductionDate(amounts.keySet()));
+        settlements.sort(Comparator.comparing((Object[] a) -> (LocalDateTime) a[2]).thenComparing(a -> a[4].toString()));
+        for (Object[] a : settlements) {
             UUID id = (UUID) a[0];
             if (result.containsKey(id)) {
                 continue;
@@ -458,6 +522,8 @@ public class ReceivableReportingService {
         BigDecimal invoiced = BigDecimal.ZERO;
         BigDecimal closing = BigDecimal.ZERO;
         BigDecimal applied = BigDecimal.ZERO;
+        BigDecimal tdsApplied = BigDecimal.ZERO;
+        BigDecimal adjustmentsApplied = BigDecimal.ZERO;
         BigDecimal collected = BigDecimal.ZERO;
         long payments;
         long due;
@@ -484,7 +550,8 @@ public class ReceivableReportingService {
             BigDecimal byDue = due == 0 ? null
                     : BigDecimal.valueOf(paidByDue * 100).divide(BigDecimal.valueOf(due), 2, java.math.RoundingMode.HALF_UP);
             return new ReceivableReportingDtos.CurrencyCollectionPerformance(currency, opening, invoiced, collected,
-                    payments, applied, closing, rate, dso, sortedDays.size(), average, median, due, paidByDue, byDue);
+                    payments, applied, closing, rate, dso, sortedDays.size(), average, median, due, paidByDue, byDue,
+                    tdsApplied, adjustmentsApplied);
         }
     }
 

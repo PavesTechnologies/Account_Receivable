@@ -68,6 +68,7 @@ public class BillingConfigurationChangeTrackingService {
                 .previousBillingContext(configuration.getBillingContext())
                 .previousProductName(configuration.getProductName())
                 .previousProductDescription(configuration.getProductDescription())
+                .previousSacCode(configuration.getSacCode())
                 .build();
 
         BillingConfigurationSnapshot saved = snapshotRepository.save(snapshot);
@@ -254,6 +255,9 @@ public class BillingConfigurationChangeTrackingService {
                 previous.getTaxRegion() != null ? previous.getTaxRegion().getTaxRegionName() : null,
                 current.getTaxRegion() != null ? current.getTaxRegion().getTaxRegionName() : null,
                 "TAX");
+
+        recordChange(snapshot, "sacCode", "SAC", "STRING",
+                previous.getSacCode(), current.getSacCode(), "TAX");
     }
 
     @Transactional
@@ -355,6 +359,7 @@ public class BillingConfigurationChangeTrackingService {
         configuration.setPaymentTerm(snapshot.getPreviousPaymentTerm());
         configuration.setBillingFrequency(snapshot.getPreviousBillingFrequency());
         configuration.setTaxRegion(snapshot.getPreviousTaxRegion());
+        configuration.setSacCode(snapshot.getPreviousSacCode());
         configuration.setContractValue(snapshot.getPreviousContractValue());
         configuration.setExpenseBillingEligible(snapshot.getPreviousExpenseBillingEligible());
         configuration.setEffectiveFrom(snapshot.getPreviousEffectiveFrom());

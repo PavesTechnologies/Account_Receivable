@@ -95,6 +95,18 @@ public class PaymentService {
     private final ImapProperties imapProperties;
     private final IncomingEmailViews incomingEmailViews;
 
+    /**
+     * Customer TDS settlement (GST/TDS compliance). Setter-injected and optional, so every existing construction of
+     * this service keeps working: without it, allocation lines carrying TDS are refused and nothing else changes.
+     * Balances always include ACTIVE TDS (read through {@link PaymentAllocationRepository#sumActiveTdsByReceivable}).
+     */
+    private com.AccountReceivableManagement.service_Imple.tax_compliance.TdsSettlementService tdsSettlement;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setTdsSettlement(com.AccountReceivableManagement.service_Imple.tax_compliance.TdsSettlementService tdsSettlement) {
+        this.tdsSettlement = tdsSettlement;
+    }
+
     // ================================================================ confirmation review
 
     /**
@@ -363,6 +375,15 @@ public class PaymentService {
         allocation.setUnallocatedAt(LocalDateTime.now());
         allocation.setUnallocationReason(why);
         allocationRepository.saveAndFlush(allocation);
+        // TDS recorded together with this cash allocation is undone with it (same receivable, already locked).
+        if (tdsSettlement != null) {
+            for (var deduction : tdsSettlement.activeForAllocation(allocationId)) {
+                tdsSettlement.reverseLocked(deduction, "Allocation undone: " + why, actor);
+                event(payment, PaymentEventType.TDS_REVERSED, PaymentStatus.POSTED, PaymentStatus.POSTED,
+                        deduction.getDeductedAmount(), deduction.getInvoiceId(), "TDS reversed with its allocation: " + why,
+                        actor);
+            }
+        }
         locked.forEach(this::recompute);
         event(payment, PaymentEventType.UNALLOCATED, PaymentStatus.POSTED, PaymentStatus.POSTED, allocation.getAmount(),
                 allocation.getInvoiceId(), why, actor);
@@ -376,14 +397,28 @@ public class PaymentService {
             return; // the same request was already applied
         }
         Map<UUID, BigDecimal> requested = new LinkedHashMap<>();
+        Map<UUID, com.AccountReceivableManagement.dto.tax_compliance.TaxComplianceDtos.TdsLine> tdsLines = new LinkedHashMap<>();
         for (PaymentDtos.AllocationLine line : lines) {
             if (line.invoiceId() == null) {
                 throw new GlobalExceptionHandler.ValidationException("Every allocation needs an invoice.");
             }
-            BigDecimal amount = money(line.amount(), "Allocation amount");
+            BigDecimal amount;
+            if (line.tds() == null) {
+                amount = money(line.amount(), "Allocation amount");
+            } else {
+                if (tdsSettlement == null) {
+                    throw new GlobalExceptionHandler.ValidationException("TDS settlement is not available.");
+                }
+                amount = moneyOrZero(line.amount(), "Allocation amount");
+                tdsLines.put(line.invoiceId(), line.tds());
+            }
             if (requested.put(line.invoiceId(), amount) != null) {
                 throw new GlobalExceptionHandler.ValidationException("An invoice may appear only once per allocation request.");
             }
+        }
+        if (idempotencyKey != null && tdsSettlement != null && !tdsLines.isEmpty()
+                && tdsSettlement.alreadyRecorded(tdsKey(idempotencyKey, tdsLines.keySet().iterator().next()))) {
+            return; // the same request (TDS part) was already applied
         }
 
         // All checks below run under the payment lock (taken by the caller) and these receivable locks.
@@ -415,23 +450,29 @@ public class PaymentService {
                 throw new GlobalExceptionHandler.ValidationException("Invoice " + receivable.getInvoiceNumber()
                         + " is in " + receivable.getCurrencyCode() + "; the payment is in " + payment.getCurrencyCode() + ".");
             }
-            BigDecimal outstanding = receivable.getInvoiceAmount()
-                    .subtract(allocationRepository.sumPostedByReceivable(receivable.getReceivableId()));
+            BigDecimal outstanding = outstandingOf(receivable);
             if (outstanding.signum() <= 0) {
                 throw new GlobalExceptionHandler.ValidationException("Invoice " + receivable.getInvoiceNumber()
                         + " is already fully paid.");
             }
-            if (entry.getValue().compareTo(outstanding) > 0) {
-                throw new GlobalExceptionHandler.ValidationException("Allocation " + entry.getValue() + " to invoice "
+            BigDecimal tds = tdsLines.containsKey(entry.getKey()) && tdsLines.get(entry.getKey()).tdsAmount() != null
+                    ? tdsLines.get(entry.getKey()).tdsAmount() : BigDecimal.ZERO;
+            if (entry.getValue().add(tds).compareTo(outstanding) > 0) {
+                throw new GlobalExceptionHandler.ValidationException("Allocation " + entry.getValue()
+                        + (tds.signum() > 0 ? " + TDS " + tds : "") + " to invoice "
                         + receivable.getInvoiceNumber() + " exceeds its outstanding balance " + outstanding
                         + "; the excess stays unapplied on the payment.");
             }
         }
 
         LocalDateTime now = LocalDateTime.now();
+        Map<UUID, UUID> allocationIds = new LinkedHashMap<>();
         for (Map.Entry<UUID, BigDecimal> entry : requested.entrySet()) {
+            if (entry.getValue().signum() == 0) {
+                continue; // TDS-only line: no cash applied
+            }
             Receivable receivable = byInvoice.get(entry.getKey());
-            allocationRepository.save(PaymentAllocation.builder()
+            PaymentAllocation saved = allocationRepository.save(PaymentAllocation.builder()
                     .paymentId(payment.getPaymentId())
                     .invoiceId(entry.getKey())
                     .receivableId(receivable.getReceivableId())
@@ -443,26 +484,66 @@ public class PaymentService {
                     .allocatedByUserId(actor.userId())
                     .allocatedAt(now)
                     .build());
+            allocationIds.put(entry.getKey(), saved.getPaymentAllocationId());
         }
         try {
             allocationRepository.flush();
         } catch (DataIntegrityViolationException ex) {
             throw new GlobalExceptionHandler.DuplicateResourceException("This allocation request was already applied.");
         }
+        // TDS recorded in the same transaction, under the same payment and receivable locks.
+        for (Map.Entry<UUID, com.AccountReceivableManagement.dto.tax_compliance.TaxComplianceDtos.TdsLine> entry
+                : tdsLines.entrySet()) {
+            var deduction = tdsSettlement.recordLocked(byInvoice.get(entry.getKey()), payment,
+                    allocationIds.get(entry.getKey()), entry.getValue(), tdsKey(idempotencyKey, entry.getKey()), actor);
+            event(payment, PaymentEventType.TDS_RECORDED, PaymentStatus.POSTED, PaymentStatus.POSTED,
+                    deduction.getDeductedAmount(), entry.getKey(), "Customer TDS u/s " + deduction.getSectionCode()
+                            + " settled on invoice " + deduction.getInvoiceNumber(), actor);
+        }
         for (Map.Entry<UUID, BigDecimal> entry : requested.entrySet()) {
             recompute(byInvoice.get(entry.getKey()));
-            event(payment, PaymentEventType.ALLOCATED, PaymentStatus.POSTED, PaymentStatus.POSTED, entry.getValue(),
-                    entry.getKey(), "Allocated to invoice " + byInvoice.get(entry.getKey()).getInvoiceNumber(), actor);
+            if (entry.getValue().signum() > 0) {
+                event(payment, PaymentEventType.ALLOCATED, PaymentStatus.POSTED, PaymentStatus.POSTED, entry.getValue(),
+                        entry.getKey(), "Allocated to invoice " + byInvoice.get(entry.getKey()).getInvoiceNumber(), actor);
+            }
         }
     }
 
     /**
-     * Recomputes a (locked) receivable from the ACTIVE allocations of POSTED payments: outstanding balance and payment
-     * status. A negative result is impossible by the checks above; if it ever occurred the transaction is refused.
+     * The receivable's current outstanding balance, computed from its settlement rows (the rule of
+     * {@link #recompute}): invoice total + approved debit notes - posted cash - active TDS - approved credit notes and
+     * write-offs. Call under the receivable lock when the result guards a write.
      */
-    void recompute(Receivable receivable) {
-        BigDecimal paid = allocationRepository.sumPostedByReceivable(receivable.getReceivableId());
-        BigDecimal outstanding = receivable.getInvoiceAmount().subtract(paid);
+    public BigDecimal outstandingOf(Receivable receivable) {
+        UUID id = receivable.getReceivableId();
+        return receivable.getInvoiceAmount()
+                .add(nz(allocationRepository.sumApprovedDebitNotesByReceivable(id)))
+                .subtract(nz(allocationRepository.sumPostedByReceivable(id)))
+                .subtract(nz(allocationRepository.sumActiveTdsByReceivable(id)))
+                .subtract(nz(allocationRepository.sumApprovedReductionsByReceivable(id)));
+    }
+
+    private static String tdsKey(String idempotencyKey, UUID invoiceId) {
+        return idempotencyKey == null ? null : idempotencyKey + ":" + invoiceId;
+    }
+
+    private static BigDecimal nz(BigDecimal value) {
+        return value == null ? BigDecimal.ZERO : value;
+    }
+
+    /**
+     * Recomputes a (locked) receivable from its settlement: ACTIVE allocations of POSTED payments plus ACTIVE customer
+     * TDS deductions - outstanding balance and payment status. A negative result is impossible by the checks above;
+     * if it ever occurred the transaction is refused.
+     */
+    public void recompute(Receivable receivable) {
+        UUID id = receivable.getReceivableId();
+        // Settled = posted cash + active TDS + approved credit notes / write-offs; owed = invoice + approved debit notes.
+        BigDecimal paid = nz(allocationRepository.sumPostedByReceivable(id))
+                .add(nz(allocationRepository.sumActiveTdsByReceivable(id)))
+                .add(nz(allocationRepository.sumApprovedReductionsByReceivable(id)));
+        BigDecimal outstanding = receivable.getInvoiceAmount()
+                .add(nz(allocationRepository.sumApprovedDebitNotesByReceivable(id))).subtract(paid);
         if (outstanding.signum() < 0) {
             throw new GlobalExceptionHandler.ValidationException("Invoice " + receivable.getInvoiceNumber()
                     + " would be over-allocated by " + outstanding.negate() + "; nothing was changed.");
@@ -544,7 +625,16 @@ public class PaymentService {
                 PaymentAllocationStatus.ACTIVE);
         Set<UUID> receivableIds = new HashSet<>();
         active.forEach(a -> receivableIds.add(a.getReceivableId()));
+        // Customer TDS recorded with this payment is part of the same settlement and is reversed with it.
+        List<com.AccountReceivableManagement.entity.tax_compliance.CustomerTdsDeduction> tds = tdsSettlement == null
+                ? List.of() : tdsSettlement.activeForPayment(payment.getPaymentId());
+        tds.forEach(t -> receivableIds.add(t.getReceivableId()));
         List<Receivable> locked = receivableIds.isEmpty() ? List.of() : receivableRepository.lockByIds(receivableIds);
+        for (var deduction : tds) {
+            tdsSettlement.reverseLocked(deduction, "Payment reversed: " + reversal.getReason(), actor);
+            event(payment, PaymentEventType.TDS_REVERSED, PaymentStatus.POSTED, PaymentStatus.POSTED,
+                    deduction.getDeductedAmount(), deduction.getInvoiceId(), "TDS reversed with the payment", actor);
+        }
 
         BigDecimal released = BigDecimal.ZERO;
         for (PaymentAllocation allocation : active) {
@@ -751,7 +841,8 @@ public class PaymentService {
                                 r.getDecisionComment(), r.getReversedAllocationAmount(), r.getCompletedAt())).toList(),
                 eventRepository.findByPaymentIdOrderByOccurredAtAsc(paymentId).stream()
                         .map(e -> new PaymentDtos.EventView(e.getEventType(), e.getFromStatus(), e.getToStatus(),
-                                e.getAmount(), e.getInvoiceId(), e.getNote(), e.getActorName(), e.getOccurredAt())).toList());
+                                e.getAmount(), e.getInvoiceId(), e.getNote(), e.getActorName(), e.getOccurredAt())).toList(),
+                tdsSettlement == null ? List.of() : tdsSettlement.ofPayment(paymentId));
     }
 
     /** Invoice total, posted allocations, outstanding balance and payment status, with the allocation history. */
@@ -763,11 +854,12 @@ public class PaymentService {
                 .orElseThrow(() -> new GlobalExceptionHandler.ValidationException(
                         "Invoice " + invoice.getInvoiceNumber() + " has not been sent to the client, so it has no balance yet."));
         BigDecimal posted = allocationRepository.sumPostedByReceivable(receivable.getReceivableId());
+        BigDecimal tds = nz(allocationRepository.sumActiveTdsByReceivable(receivable.getReceivableId()));
         return new PaymentDtos.InvoiceBalance(invoiceId, invoice.getInvoiceNumber(), receivable.getClientId(),
                 receivable.getClientName(), receivable.getCurrencyCode(), receivable.getInvoiceAmount(), posted,
                 receivable.getOutstandingBalance(), paymentStatus(receivable),
                 allocationRepository.findByInvoiceIdOrderByAllocatedAtAsc(invoiceId).stream()
-                        .map(PaymentService::allocationView).toList());
+                        .map(PaymentService::allocationView).toList(), tds, posted.add(tds));
     }
 
     /** Sent invoices of a client with an outstanding balance (optionally in one currency) - allocation targets. */
@@ -925,6 +1017,14 @@ public class PaymentService {
             throw new GlobalExceptionHandler.ValidationException(what + " can have at most 2 decimal places.");
         }
         return value.setScale(2, java.math.RoundingMode.UNNECESSARY);
+    }
+
+    /** Zero or positive, at most 2 decimals (cash part of a line that also carries TDS). */
+    private static BigDecimal moneyOrZero(BigDecimal value, String what) {
+        if (value == null || value.signum() == 0) {
+            return BigDecimal.ZERO.setScale(2);
+        }
+        return money(value, what);
     }
 
     private static String requireText(String value, String message, int max) {

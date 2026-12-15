@@ -76,6 +76,42 @@ public class FinancialSecurityProperties {
         @NotNull
         private List<String> paymentReversalAuthorities = new ArrayList<>();
 
+        /** May maintain tax configuration drafts. Empty = the default (either finance role). */
+        @NotNull
+        private List<String> taxConfigurationMaintenanceAuthorities = new ArrayList<>();
+
+        /** May approve tax configuration and verify LUTs. Empty = Finance Manager. */
+        @NotNull
+        private List<String> taxConfigurationApprovalAuthorities = new ArrayList<>();
+
+        /** May record customer TDS deductions. Empty = the default (either finance role). */
+        @NotNull
+        private List<String> tdsSettlementAuthorities = new ArrayList<>();
+
+        /** May reverse customer TDS deductions. Empty = the default (either finance role). */
+        @NotNull
+        private List<String> tdsReversalAuthorities = new ArrayList<>();
+
+        /** May reconcile TDS receivable (Form 16A, 26AS/AIS). Empty = the default (either finance role). */
+        @NotNull
+        private List<String> tdsReconciliationAuthorities = new ArrayList<>();
+
+        /** May prepare and validate GST returns. Empty = the default (either finance role). */
+        @NotNull
+        private List<String> gstReturnPreparationAuthorities = new ArrayList<>();
+
+        /** May record GST return filing (ARN). Empty = Finance Manager. */
+        @NotNull
+        private List<String> gstReturnFilingAuthorities = new ArrayList<>();
+
+        /** May raise credit notes, debit notes and write-offs. Empty = the default (either finance role). */
+        @NotNull
+        private List<String> receivableAdjustmentAuthorities = new ArrayList<>();
+
+        /** May approve / reject / cancel credit notes, debit notes and write-offs. Empty = Finance Manager. */
+        @NotNull
+        private List<String> receivableAdjustmentApprovalAuthorities = new ArrayList<>();
+
         /**
          * Maker-checker: the user who submitted a billing configuration or an
          * invoice for approval cannot approve it. Records submitted by the
