@@ -79,7 +79,8 @@ public interface BillingSnapshotItemRepository extends JpaRepository<BillingSnap
             SELECT new com.AccountReceivableManagement.dto.billing_data_acquisition.BilledSourceClaimDto(
                 i.billedSourceReferenceId, s.id, s.snapshotNumber, s.status, s.batchSequence,
                 s.billingConfigurationId, s.billingPeriodStart, s.billingPeriodEnd,
-                inv.invoiceId, inv.invoiceNumber, inv.status)
+                inv.invoiceId, inv.invoiceNumber, inv.status,
+                i.quantity, i.rate, i.amount, i.rateCurrency)
             FROM BillingSnapshotItem i
               JOIN i.billingSnapshot s
               LEFT JOIN com.AccountReceivableManagement.entity.invoice_generation.Invoice inv

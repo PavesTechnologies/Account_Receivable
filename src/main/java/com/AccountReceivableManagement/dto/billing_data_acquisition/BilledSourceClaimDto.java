@@ -8,6 +8,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.UUID;
 
@@ -49,6 +50,39 @@ public class BilledSourceClaimDto {
 
     /** The invoice's own status: only SENT means it reached the client. Null when there is no invoice. */
     private InvoiceStatus invoiceStatus;
+
+    /**
+     * What the claiming snapshot actually billed for this record - the frozen quantity, rate and amount of
+     * its line, not a recalculation. Lets a claimed day be shown with the same columns as a billable one.
+     * Null on a claim read by a query that does not project the line.
+     */
+    private BigDecimal billedQuantity;
+    private BigDecimal billedRate;
+    private BigDecimal billedAmount;
+
+    /** Currency of {@link #billedRate} and {@link #billedAmount}, as recorded on the claiming line. */
+    private String billedCurrency;
+
+    /**
+     * How far the claim has gone, for display: merely held by a snapshot, invoiced, or delivered to the
+     * client. Derived - never stored - so it cannot disagree with the statuses it is read from.
+     */
+    public enum ClaimState {
+        /** Held by a live snapshot, no invoice yet: cancelling that snapshot releases the record. */
+        CLAIMED,
+        /** An invoice has been generated from the claiming snapshot but not delivered. */
+        INVOICED,
+        /** The claiming snapshot's invoice has been sent to the client. */
+        SENT_TO_CLIENT
+    }
+
+    /** {@link ClaimState} of this claim, from the snapshot's invoice (if any) and that invoice's status. */
+    public ClaimState getClaimState() {
+        if (invoiceId == null) {
+            return ClaimState.CLAIMED;
+        }
+        return invoiceStatus == InvoiceStatus.SENT ? ClaimState.SENT_TO_CLIENT : ClaimState.INVOICED;
+    }
 
     /** True once an invoice exists, whatever its status. */
     public boolean isInvoiced() {
