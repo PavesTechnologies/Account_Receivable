@@ -118,6 +118,16 @@ public class BillingConfiguration {
 
     private LocalDate effectiveTo;
 
+    /**
+     * Set when Effective From / Effective To changed after Billing Snapshots had already been acquired
+     * against this configuration: the snapshots the new window leaves stale were cancelled with the edit,
+     * and the periods of the new window still have to be acquired. Acquisition only runs against an
+     * APPROVED configuration and an edit sends this one back for approval, so the re-acquisition happens
+     * on the next approval, which clears the flag.
+     */
+    @Column(name = "snapshot_resync_pending")
+    private Boolean snapshotResyncPending;
+
     @Column(name = "hourly_rate")
     private BigDecimal hourlyRate;
 

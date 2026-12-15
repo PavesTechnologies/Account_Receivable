@@ -109,11 +109,26 @@ public class TimeAndMaterialBillingStrategy implements BillingAcquisitionStrateg
                         request.getBillingPeriodEnd(), effectiveScope))
                 .expensesChecked(configuration != null && configuration.isExpenseEligible())
                 .alreadyClaimedTimesheetCount(fetched.alreadyClaimed())
+                .alreadyBilledTimesheets(fetched.alreadyBilled())
                 .build();
     }
 
-    /** Timesheets eligible for acquisition, and how many approved ones were left out as already claimed. */
-    public record FetchedTimesheets(List<TimesheetDto> eligible, int alreadyClaimed) {
+    /**
+     * Timesheets eligible for acquisition, and the approved ones left out because a live snapshot already
+     * claims them - each with what holds it, so a period can be shown day by day instead of as a count.
+     */
+    public record FetchedTimesheets(List<TimesheetDto> eligible,
+                                    List<com.AccountReceivableManagement.dto.billing_data_acquisition
+                                            .BilledTimesheetDto> alreadyBilled) {
+
+        public static FetchedTimesheets of(List<TimesheetDto> eligible) {
+            return new FetchedTimesheets(eligible, List.of());
+        }
+
+        /** How many approved timesheets were left out as already claimed. */
+        public int alreadyClaimed() {
+            return alreadyBilled == null ? 0 : alreadyBilled.size();
+        }
     }
 
     /**
@@ -126,7 +141,7 @@ public class TimeAndMaterialBillingStrategy implements BillingAcquisitionStrateg
         List<TimesheetDto> timesheets = timesheetIntegration.getApprovedTimesheets(projectId, start, end);
         List<TimesheetDto> eligible = timesheets == null ? new ArrayList<>() : new ArrayList<>(timesheets);
         if (scope == null || !scope.skipAlreadyClaimed() || eligible.isEmpty()) {
-            return new FetchedTimesheets(eligible, 0);
+            return FetchedTimesheets.of(eligible);
         }
         if (billingSnapshotItemRepository == null) {
             // Fail closed: without the claim lookup an already-billed timesheet could be billed again.
@@ -140,19 +155,55 @@ public class TimeAndMaterialBillingStrategy implements BillingAcquisitionStrateg
             }
         }
         if (ids.isEmpty()) {
-            return new FetchedTimesheets(eligible, 0);
+            return FetchedTimesheets.of(eligible);
         }
-        List<String> claimedList = billingSnapshotItemRepository.findClaimedSourceReferenceIds(
-                BillingItemType.TIME_ENTRY, ids, BillingSnapshotStatus.CANCELLED, scope.owningSnapshotId());
-        Set<String> claimed = claimedList == null ? Set.of() : new HashSet<>(claimedList);
-        if (claimed.isEmpty()) {
-            return new FetchedTimesheets(eligible, 0);
+        List<com.AccountReceivableManagement.dto.billing_data_acquisition.BilledSourceClaimDto> claims =
+                billingSnapshotItemRepository.findSourceClaims(
+                        BillingItemType.TIME_ENTRY, ids, BillingSnapshotStatus.CANCELLED, scope.owningSnapshotId());
+
+        /*
+         * One claim per source record. A record can only be held by one live snapshot - the
+         * uk_billing_snapshot_item_billed_source key sees to that - but the invoice join can repeat a row
+         * if a snapshot ever had more than one invoice, so the first claim of each id wins and an invoiced
+         * one is preferred, being the stronger statement about the record.
+         */
+        java.util.Map<String, com.AccountReceivableManagement.dto.billing_data_acquisition.BilledSourceClaimDto>
+                claimBySource = new java.util.LinkedHashMap<>();
+        if (claims != null) {
+            for (var claim : claims) {
+                claimBySource.merge(claim.getSourceReferenceId(), claim,
+                        (kept, other) -> kept.getInvoiceId() != null ? kept : other);
+            }
         }
-        int before = eligible.size();
-        eligible.removeIf(timesheet -> claimed.contains(timesheet.getSourceReferenceId()));
+        if (claimBySource.isEmpty()) {
+            return FetchedTimesheets.of(eligible);
+        }
+
+        List<com.AccountReceivableManagement.dto.billing_data_acquisition.BilledTimesheetDto> alreadyBilled =
+                new ArrayList<>();
+        eligible.removeIf(timesheet -> {
+            var claim = claimBySource.get(timesheet.getSourceReferenceId());
+            if (claim == null) {
+                return false;
+            }
+            alreadyBilled.add(com.AccountReceivableManagement.dto.billing_data_acquisition.BilledTimesheetDto.builder()
+                    .sourceReferenceId(timesheet.getSourceReferenceId())
+                    .resourceId(timesheet.getResourceId())
+                    .employee(timesheet.getResourceName())
+                    .workDate(timesheet.getWorkDate())
+                    .hours(timesheet.getHours())
+                    .claim(claim)
+                    .build());
+            return true;
+        });
+
+        alreadyBilled.sort(java.util.Comparator.comparing(
+                com.AccountReceivableManagement.dto.billing_data_acquisition.BilledTimesheetDto::getWorkDate,
+                java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())));
+
         log.info("[TimeAndMaterialAcquisition] projectId={} period={}..{} excluded {} already-claimed timesheet(s); "
-                + "{} newly eligible", projectId, start, end, before - eligible.size(), eligible.size());
-        return new FetchedTimesheets(eligible, before - eligible.size());
+                + "{} newly eligible", projectId, start, end, alreadyBilled.size(), eligible.size());
+        return new FetchedTimesheets(eligible, alreadyBilled);
     }
 
     /**

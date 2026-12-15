@@ -13,6 +13,7 @@ import com.AccountReceivableManagement.repo.projectbilling_config.BillingTMRateD
 import com.AccountReceivableManagement.service_interface.concurrency_approval.RecordActionLockService;
 import com.AccountReceivableManagement.service_interface.projectbilling_config.BillingTMRateDiscountService;
 import com.AccountReceivableManagement.util.TmRateCalculator;
+import com.AccountReceivableManagement.util.TmRateCardRules;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -34,6 +35,8 @@ public class BillingTMRateDiscountServiceImpl implements BillingTMRateDiscountSe
     private final BillingTMRateDiscountRepository discountRepository;
     private final BillingConfigurationRepository billingConfigurationRepository;
     private final RecordActionLockService recordActionLockService;
+    private final com.AccountReceivableManagement.repo.projectbilling_config.BillingTMRateCardRepository
+            rateCardRepository;
 
     @Override
     public BillingTMRateDiscountResponseDto addDiscount(UUID rateCardId, BillingTMRateDiscountRequestDto request) {
@@ -115,11 +118,28 @@ public class BillingTMRateDiscountServiceImpl implements BillingTMRateDiscountSe
         touchConfiguration(configuration);
     }
 
-    /** Lock order configuration -> rate card, matching the rate-card service, so concurrent writers cannot deadlock. */
+    /**
+     * Lock order configuration -&gt; rate card, matching the rate-card service, so concurrent writers cannot
+     * deadlock.
+     *
+     * <p>The id is resolved through the rate card's supersession chain first. Editing a card replaces its
+     * row, so a client holding the pre-edit id would otherwise hang a discount period off a deactivated
+     * card, where it silently never applies.
+     */
     private BillingTMRateCard lockRateCardInOrder(UUID rateCardId) {
-        discountRepository.findConfigurationIdByRateCardId(rateCardId).ifPresent(discountRepository::lockConfiguration);
-        return discountRepository.lockRateCard(rateCardId)
+        UUID currentId = TmRateCardRules.current(rateCardId, rateCardRepository::findById)
+                .map(BillingTMRateCard::getRateCardId)
+                .orElse(rateCardId);
+
+        discountRepository.findConfigurationIdByRateCardId(currentId).ifPresent(discountRepository::lockConfiguration);
+        BillingTMRateCard rateCard = discountRepository.lockRateCard(currentId)
                 .orElseThrow(() -> new GlobalExceptionHandler.ResourceNotFoundException("Rate Card not found."));
+
+        if (Boolean.FALSE.equals(rateCard.getIsActive())) {
+            throw new GlobalExceptionHandler.ResourceNotFoundException(
+                    "This rate card has been deleted. Refresh the rate card list and try again.");
+        }
+        return rateCard;
     }
 
     private BillingTMRateDiscount findActive(UUID discountId) {
@@ -143,8 +163,7 @@ public class BillingTMRateDiscountServiceImpl implements BillingTMRateDiscountSe
         BillingConfiguration configuration = rateCard.getBillingConfiguration();
         recordActionLockService.validateNotLockedByAnotherUser(
                 LockResourceType.BILLING_CONFIGURATION, configuration.getBillingConfigurationId());
-        if (configuration.getBillingType() == null
-                || !configuration.getBillingType().getBillingTypeName().trim().equalsIgnoreCase("Timesheet Based")) {
+        if (!TmRateCardRules.isTimeAndMaterial(configuration.getBillingType())) {
             throw new GlobalExceptionHandler.ValidationException(
                     "Discount periods can only be created for Time & Material billing.");
         }

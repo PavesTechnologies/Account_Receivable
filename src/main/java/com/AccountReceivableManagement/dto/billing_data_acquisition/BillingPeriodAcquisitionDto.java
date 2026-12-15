@@ -41,6 +41,14 @@ public class BillingPeriodAcquisitionDto {
     private Integer newExpenseCount;
     private BigDecimal newExpenseAmount;
 
+    /**
+     * The period's approved timesheets that a live Billing Snapshot already claims, each with what holds
+     * it and whether that snapshot has been invoiced or sent. Together with the counts above this is the
+     * whole week: days already billed, days in flight, and days still to acquire.
+     */
+    @Builder.Default
+    private List<BilledTimesheetDto> billedTimesheets = new ArrayList<>();
+
     private boolean hasNewItems;
     /** The period already has at least one live (non-cancelled) batch. */
     private boolean previouslyAcquired;

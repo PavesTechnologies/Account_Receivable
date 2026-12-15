@@ -289,11 +289,10 @@ public class BillingSnapshotServiceImpl implements BillingSnapshotService {
 
         if (incremental && hasNoSourceRecords(acquisitionResult)) {
             // Never an empty snapshot: nothing new means no batch at all.
-            int alreadyClaimed = acquisitionResult != null ? acquisitionResult.getAlreadyClaimedTimesheetCount() : 0;
             return ApiResponse.failure("No new approved, billable timesheets or eligible expenses were found for "
                     + "billing period " + request.getBillingPeriodStart() + " to " + request.getBillingPeriodEnd()
-                    + (alreadyClaimed > 0 ? " (" + alreadyClaimed + " approved timesheet(s) are already billed in "
-                    + "earlier batches)" : "") + "; no billing batch was created.");
+                    + describeExistingClaims(acquisitionResult, request.getBillingConfigurationId())
+                    + "; no billing batch was created.");
         }
 
         ValidationResultDto validationResult = billingAcquisitionValidator.validate(acquisitionResult);
@@ -700,6 +699,74 @@ public class BillingSnapshotServiceImpl implements BillingSnapshotService {
         Integer highest = billingSnapshotRepository.findMaxBatchSequence(request.getProjectId(),
                 request.getBillingPeriodStart(), request.getBillingPeriodEnd());
         return highest == null ? 1 : highest + 1;
+    }
+
+    /**
+     * Why nothing was left to acquire: which snapshots hold the period's approved timesheets, whether any
+     * of them has been invoiced, and - because claims are global by source record - whether the holder
+     * belongs to a different billing configuration of the same project, which is otherwise invisible to
+     * whoever is looking at this one.
+     */
+    private static String describeExistingClaims(BillingAcquisitionResultDto result, UUID askingConfigurationId) {
+        if (result == null || result.getAlreadyBilledTimesheets() == null
+                || result.getAlreadyBilledTimesheets().isEmpty()) {
+
+            int count = result != null ? result.getAlreadyClaimedTimesheetCount() : 0;
+            return count > 0
+                    ? " (" + count + " approved timesheet(s) are already billed in earlier batches)"
+                    : "";
+        }
+
+        List<com.AccountReceivableManagement.dto.billing_data_acquisition.BilledTimesheetDto> billed =
+                result.getAlreadyBilledTimesheets();
+
+        // One entry per claiming snapshot, in the order met, with how many of the period's days it holds.
+        Map<UUID, com.AccountReceivableManagement.dto.billing_data_acquisition.BilledSourceClaimDto> holders =
+                new java.util.LinkedHashMap<>();
+        Map<UUID, Integer> heldDays = new java.util.LinkedHashMap<>();
+        boolean otherConfiguration = false;
+
+        for (var entry : billed) {
+            var claim = entry.getClaim();
+            if (claim == null || claim.getSnapshotId() == null) {
+                continue;
+            }
+            holders.putIfAbsent(claim.getSnapshotId(), claim);
+            heldDays.merge(claim.getSnapshotId(), 1, Integer::sum);
+            if (askingConfigurationId != null && claim.getBillingConfigurationId() != null
+                    && !askingConfigurationId.equals(claim.getBillingConfigurationId())) {
+                otherConfiguration = true;
+            }
+        }
+        if (holders.isEmpty()) {
+            return " (" + billed.size() + " approved timesheet(s) are already billed in earlier batches)";
+        }
+
+        StringBuilder message = new StringBuilder(" (" + billed.size()
+                + " approved timesheet(s) are already claimed: ");
+        boolean first = true;
+        for (var holder : holders.values()) {
+            if (!first) {
+                message.append("; ");
+            }
+            first = false;
+            message.append(heldDays.get(holder.getSnapshotId()))
+                    .append(" by snapshot ")
+                    .append(holder.getSnapshotNumber())
+                    .append(" [").append(holder.getSnapshotStatus()).append("]");
+
+            if (holder.getInvoiceId() != null) {
+                message.append(", invoiced as ").append(holder.getInvoiceNumber())
+                        .append(" [").append(holder.getInvoiceStatus()).append("]");
+            } else {
+                message.append(", not invoiced - cancelling that snapshot releases them");
+            }
+        }
+        if (otherConfiguration) {
+            message.append(". Some of these snapshots belong to a different billing configuration of this "
+                    + "project: a timesheet is claimed once, whichever configuration billed it");
+        }
+        return message.append(")").toString();
     }
 
     private static boolean hasNoSourceRecords(BillingAcquisitionResultDto result) {

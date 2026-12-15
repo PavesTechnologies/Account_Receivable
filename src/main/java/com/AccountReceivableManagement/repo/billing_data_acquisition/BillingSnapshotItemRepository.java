@@ -64,4 +64,35 @@ public interface BillingSnapshotItemRepository extends JpaRepository<BillingSnap
             @Param("sourceReferenceIds") Collection<String> sourceReferenceIds,
             @Param("ignoredStatus") BillingSnapshotStatus ignoredStatus,
             @Param("excludedSnapshotId") UUID excludedSnapshotId);
+
+    /**
+     * The same claims as {@link #findClaimedSourceReferenceIds}, with what holds each one: the claiming
+     * snapshot (its configuration, period, batch and status) and that snapshot's invoice if one exists.
+     * Lets a caller say which record is held by what, and whether that claim can still be released, rather
+     * than only how many were left out.
+     *
+     * <p>The invoice join is on {@code Invoice.billingSnapshotId}, which is a plain column rather than an
+     * association, so it is an explicit ON join. It is a LEFT join: a claimed record usually has no invoice
+     * yet, and that is exactly the case worth reporting.
+     */
+    @Query("""
+            SELECT new com.AccountReceivableManagement.dto.billing_data_acquisition.BilledSourceClaimDto(
+                i.billedSourceReferenceId, s.id, s.snapshotNumber, s.status, s.batchSequence,
+                s.billingConfigurationId, s.billingPeriodStart, s.billingPeriodEnd,
+                inv.invoiceId, inv.invoiceNumber, inv.status)
+            FROM BillingSnapshotItem i
+              JOIN i.billingSnapshot s
+              LEFT JOIN com.AccountReceivableManagement.entity.invoice_generation.Invoice inv
+                     ON inv.billingSnapshotId = s.id
+            WHERE i.itemType = :itemType
+              AND i.billedSourceReferenceId IN :sourceReferenceIds
+              AND i.billedSourceReferenceId IS NOT NULL
+              AND s.status <> :ignoredStatus
+              AND (:excludedSnapshotId IS NULL OR s.id <> :excludedSnapshotId)
+            """)
+    List<com.AccountReceivableManagement.dto.billing_data_acquisition.BilledSourceClaimDto> findSourceClaims(
+            @Param("itemType") BillingItemType itemType,
+            @Param("sourceReferenceIds") Collection<String> sourceReferenceIds,
+            @Param("ignoredStatus") BillingSnapshotStatus ignoredStatus,
+            @Param("excludedSnapshotId") UUID excludedSnapshotId);
 }

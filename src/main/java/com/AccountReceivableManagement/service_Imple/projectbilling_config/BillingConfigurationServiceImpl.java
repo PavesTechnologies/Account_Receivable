@@ -18,6 +18,8 @@ import com.AccountReceivableManagement.service_interface.concurrency_approval.Re
 import com.AccountReceivableManagement.service_interface.projectbilling_config.BillingConfigurationService;
 import com.AccountReceivableManagement.service_interface.projectbilling_config.BillingMilestonePlanService;
 import com.AccountReceivableManagement.service_interface.projectbilling_config.BillingPeriodCalculatorService;
+import com.AccountReceivableManagement.util.TmRateCalculator;
+import com.AccountReceivableManagement.util.TmRateCardRules;
 import com.AccountReceivableManagement.global_exception_handler.GlobalExceptionHandler;
 import com.AccountReceivableManagement.global_exception_handler.GlobalExceptionHandler.ResourceNotFoundException;
 import com.AccountReceivableManagement.global_exception_handler.GlobalExceptionHandler.ValidationException;
@@ -67,6 +69,14 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
     private final com.AccountReceivableManagement.repo.projectbilling_config.BillingConfigurationSnapshotRepository snapshotRepository;
     private final com.AccountReceivableManagement.repo.billing_data_acquisition.BillingAcquisitionRepository billingAcquisitionRepository;
     private final com.AccountReceivableManagement.repo.automatic_billing.AutomaticBillingRunRepository automaticBillingRunRepository;
+
+    /**
+     * Keeps the Billing Snapshots of a configuration in step with its Effective From / Effective To:
+     * cancels the ones a changed window leaves stale, and re-acquires the new window's periods on the
+     * approval of that change.
+     */
+    private final com.AccountReceivableManagement.service_Imple.billing_data_acquisition
+            .BillingConfigurationSnapshotResyncService snapshotResyncService;
 
     // =========================================================
     // CREATE BILLING CONFIGURATION
@@ -200,9 +210,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         /*
          * Time & Material validation.
          */
-        if (billingType.getBillingTypeName()
-                .trim()
-                .equalsIgnoreCase("Timesheet Based")) {
+        if (TmRateCardRules.isTimeAndMaterial(billingType)) {
 
             if (request.getPricingModel() == null) {
                 throw new ValidationException(
@@ -415,6 +423,15 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         configuration.setUpdatedAt(
                 LocalDateTime.now());
 
+        /*
+         * An approved edit of the effective dates owes the acquisition of its new billing periods: the
+         * snapshots of the old window were cancelled when the edit was saved, and acquisition only runs
+         * against an APPROVED configuration. This clears the flag and requests the acquisition, which
+         * reads the source systems and therefore runs once this approval has committed - a source system
+         * that cannot be read must never roll an approval back.
+         */
+        snapshotResyncService.requestResyncIfPending(configuration);
+
         BillingConfiguration saved =
                 billingConfigurationRepository.save(
                         configuration);
@@ -544,9 +561,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
      * billing types and configurations without a pricing model are not checked.
      */
     private void validateTimeAndMaterialRateCards(BillingConfiguration configuration) {
-        if (configuration.getBillingType() == null
-                || configuration.getBillingType().getBillingTypeName() == null
-                || !"Timesheet Based".equalsIgnoreCase(configuration.getBillingType().getBillingTypeName().trim())) {
+        if (!TmRateCardRules.isTimeAndMaterial(configuration.getBillingType())) {
             return;
         }
         PricingModel model = configuration.getPricingModel();
@@ -581,6 +596,19 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                         cards, card.getRateCardId(), role, card.getEffectiveFrom(), card.getEffectiveTo());
             }
         } else if (model == PricingModel.STANDARD) {
+            /*
+             * Standard billing prices a timesheet from a role-less rate card, falling back to the
+             * configuration's own hourly rate. With neither, nothing can ever be priced: every acquisition
+             * fails at the rate check instead, long after approval and with a message about one work date
+             * rather than about the configuration being unpriceable. Refuse it here, as Role-Based already
+             * refuses an empty rate schedule.
+             */
+            if (cards.isEmpty() && configuration.getHourlyRate() == null) {
+                throw new ValidationException(
+                        "Standard pricing requires an active rate card (without a role), or an hourly rate on "
+                                + "the billing configuration itself, before approval. This configuration has "
+                                + "neither, so no timesheet could be priced.");
+            }
             for (BillingTMRateCard card : cards) {
                 if (com.AccountReceivableManagement.util.TmRateCardRules.normalizeRole(card.getRoleName()) != null) {
                     throw new ValidationException("Standard pricing does not use role-specific rate cards, but the "
@@ -890,7 +918,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                 builder.fixedPriceDetails(getFixedPriceDetails(configuration));
             } else if ("Recurring".equalsIgnoreCase(billingTypeName) || "Subscription".equalsIgnoreCase(billingTypeName)) {
                 builder.recurringDetails(getRecurringDetails(configuration));
-            } else if ("Timesheet Based".equalsIgnoreCase(billingTypeName.trim())) {
+            } else if (TmRateCardRules.isTimeAndMaterial(billingTypeName)) {
                 builder.tmRateCards(getTMRateCards(configuration));
             } else if ("Milestone Plan".equalsIgnoreCase(billingTypeName)) {
                 builder.milestoneSchedules(getMilestoneSchedules(configuration));
@@ -1053,6 +1081,9 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                 .roleName(rateCard.getRoleName())
                 .rate(rateCard.getRate())
                 .ratePeriod(rateCard.getRatePeriod())
+                // Normalised the same way the rate card endpoint does, so a card read through the
+                // configuration and through /tm-rate-cards never disagree about the base rate.
+                .includeBaseRateInInvoice(TmRateCalculator.isIncluded(rateCard.getIncludeBaseRateInInvoice()))
                 .effectiveFrom(rateCard.getEffectiveFrom())
                 .effectiveTo(rateCard.getEffectiveTo())
                 .remarks(rateCard.getRemarks())
@@ -1457,6 +1488,13 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         configuration.setExpenseBillingEligible(
                 request.getExpenseBillingEligible());
 
+        /*
+         * The window as it was, so the snapshots acquired under it can be reconciled with the new one
+         * below (see snapshotResyncService).
+         */
+        LocalDate previousEffectiveFrom = configuration.getEffectiveFrom();
+        LocalDate previousEffectiveTo = configuration.getEffectiveTo();
+
         configuration.setEffectiveFrom(
                 request.getEffectiveFrom());
 
@@ -1507,6 +1545,15 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
             // Only update timestamp if no state transition occurred
             configuration.setUpdatedAt(LocalDateTime.now());
         }
+
+        /*
+         * A changed Effective From / Effective To re-cuts or drops billing periods that have already
+         * been acquired. Cancel the snapshots the new window leaves stale (which releases their claims
+         * on the underlying timesheets and expenses) and mark the configuration so that approving this
+         * edit acquires the periods of the new window.
+         */
+        snapshotResyncService.cancelSnapshotsStaleAfterEffectiveDateChange(
+                configuration, previousEffectiveFrom, previousEffectiveTo);
 
         BillingConfiguration saved =
                 billingConfigurationRepository.save(
@@ -2059,6 +2106,10 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         configuration.setExpenseBillingEligible(
                 request.getExpenseBillingEligible());
 
+        /* The window as it was, for the snapshot reconciliation below. */
+        LocalDate previousEffectiveFrom = configuration.getEffectiveFrom();
+        LocalDate previousEffectiveTo = configuration.getEffectiveTo();
+
         configuration.setEffectiveFrom(
                 request.getEffectiveFrom());
 
@@ -2093,6 +2144,15 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
 
         configuration.setUpdatedAt(
                 LocalDateTime.now());
+
+        // =========================================================
+        // RECONCILE BILLING SNAPSHOTS WITH THE NEW EFFECTIVE WINDOW
+        // Cancels the snapshots the new Effective From / Effective To
+        // leaves stale and marks the configuration so that approving
+        // this edit acquires the periods of the new window.
+        // =========================================================
+        snapshotResyncService.cancelSnapshotsStaleAfterEffectiveDateChange(
+                configuration, previousEffectiveFrom, previousEffectiveTo);
 
         // =========================================================
         // SAVE

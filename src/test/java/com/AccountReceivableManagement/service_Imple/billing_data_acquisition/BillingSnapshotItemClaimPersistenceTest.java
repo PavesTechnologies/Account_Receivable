@@ -177,6 +177,49 @@ class BillingSnapshotItemClaimPersistenceTest {
         assertThat(claimed).containsExactly("TS-1");
     }
 
+    /**
+     * The same claim, with what holds it: which snapshot, under which configuration, and - the question
+     * that decides whether the day can be freed - whether an invoice has been generated from it.
+     */
+    @Test
+    void aClaimReportsTheSnapshotHoldingIt_andThatItIsNotYetInvoiced() {
+        BillingSnapshot holder = save(snapshot(OCT_1, OCT_31, timesheet("TS-1", "Developer", "8", "1500")));
+
+        List<com.AccountReceivableManagement.dto.billing_data_acquisition.BilledSourceClaimDto> claims =
+                itemRepository.findSourceClaims(BillingItemType.TIME_ENTRY,
+                        Set.of("TS-1", "TS-9"), BillingSnapshotStatus.CANCELLED, null);
+
+        assertThat(claims).hasSize(1);
+        var claim = claims.get(0);
+        assertThat(claim.getSourceReferenceId()).isEqualTo("TS-1");
+        assertThat(claim.getSnapshotId()).isEqualTo(holder.getId());
+        assertThat(claim.getSnapshotNumber()).isEqualTo(holder.getSnapshotNumber());
+        assertThat(claim.getSnapshotStatus()).isEqualTo(BillingSnapshotStatus.READY_FOR_TAX);
+        assertThat(claim.getBillingConfigurationId()).isEqualTo(holder.getBillingConfigurationId());
+        assertThat(claim.getBillingPeriodStart()).isEqualTo(OCT_1);
+        assertThat(claim.getBillingPeriodEnd()).isEqualTo(OCT_31);
+
+        // Claimed but never invoiced: the work has not reached the client, so the claim can still be released.
+        assertThat(claim.getInvoiceId()).isNull();
+        assertThat(claim.getInvoiceStatus()).isNull();
+        assertThat(claim.isInvoiced()).isFalse();
+        assertThat(claim.isSentToClient()).isFalse();
+        assertThat(claim.isReleasable()).isTrue();
+    }
+
+    @Test
+    void aCancelledSnapshotClaimsNothing() {
+        BillingSnapshot holder = save(snapshot(OCT_1, OCT_31, timesheet("TS-1", "Developer", "8", "1500")));
+        tx.execute(status -> {
+            BillingSnapshot reloaded = snapshotRepository.findById(holder.getId()).orElseThrow();
+            reloaded.setStatus(BillingSnapshotStatus.CANCELLED);
+            return snapshotRepository.saveAndFlush(reloaded);
+        });
+
+        assertThat(itemRepository.findSourceClaims(BillingItemType.TIME_ENTRY,
+                Set.of("TS-1"), BillingSnapshotStatus.CANCELLED, null)).isEmpty();
+    }
+
     @Test
     void concurrentSnapshotsOfOverlappingPeriods_billTheSharedTimesheetExactlyOnce() throws Exception {
         CountDownLatch start = new CountDownLatch(1);
