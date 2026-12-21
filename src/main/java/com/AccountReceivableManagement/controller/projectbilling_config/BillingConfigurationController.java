@@ -1,7 +1,10 @@
 package com.AccountReceivableManagement.controller.projectbilling_config;
 
 import com.AccountReceivableManagement.dto.centralizeddto.ApiResponse;
+import com.AccountReceivableManagement.dto.centralizeddto.PagedResponse;
 import com.AccountReceivableManagement.dto.projectbilling_config.*;
+import com.AccountReceivableManagement.entity_enums.projectbilling_config.ApprovalStatus;
+import com.AccountReceivableManagement.entity_enums.projectbilling_config.BillingConfigurationStatus;
 import com.AccountReceivableManagement.service_interface.projectbilling_config.BillingConfigurationService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -138,6 +141,116 @@ public class BillingConfigurationController {
 
         return ResponseEntity.ok(
                 billingConfigurationService.getAllBillingConfigurations());
+    }
+
+    /** Rows per page when the caller does not ask for a size. */
+    static final int DEFAULT_OVERVIEW_PAGE_SIZE = 10;
+
+    /** Upper bound on {@code size}, so one request cannot ask for the whole table. */
+    static final int MAX_OVERVIEW_PAGE_SIZE = 100;
+
+    /**
+     * One page of the Project Billing Setup overview list.
+     *
+     * Every filter is optional and they combine with AND:
+     * {@code approvalStatus} (DRAFT, PENDING_APPROVAL, APPROVED, REJECTED),
+     * {@code billingStatus} (ACTIVE, INACTIVE, EXPIRED), {@code clientId},
+     * {@code billingTypeId} and {@code search} (project name, project code,
+     * client name or product name, case-insensitive). A blank value or the
+     * literal {@code ALL} means "do not filter on this", so the frontend can pass
+     * its dropdown value straight through. An {@code approvalStatus} or
+     * {@code billingStatus} that is not a known value is rejected with 400 rather
+     * than silently ignored.
+     *
+     * {@code sort} is a column key - clientProject, billing, approvalStatus,
+     * configurationStatus or lastUpdated - and {@code direction} is asc or desc;
+     * anything else falls back to most-recently-updated first. {@code page} is
+     * zero-based and {@code size} is clamped to {@value #MAX_OVERVIEW_PAGE_SIZE}.
+     *
+     * The rows are a lightweight projection, not the full configuration: use
+     * {@code GET /api/billing-configurations/{id}} for one record's detail.
+     */
+    @AnyFinanceRole
+    @GetMapping("/overview")
+    public ResponseEntity<ApiResponse<PagedResponse<BillingConfigurationSummaryDto>>> getBillingConfigurationOverview(
+            @RequestParam(name = "approvalStatus", required = false) String approvalStatus,
+            @RequestParam(name = "billingStatus", required = false) String billingStatus,
+            @RequestParam(name = "clientId", required = false) String clientId,
+            @RequestParam(name = "billingTypeId", required = false) String billingTypeId,
+            @RequestParam(name = "search", required = false) String search,
+            @RequestParam(name = "sort", required = false) String sort,
+            @RequestParam(name = "direction", defaultValue = "desc") String direction,
+            @RequestParam(name = "page", defaultValue = "0") int page,
+            @RequestParam(name = "size", defaultValue = "" + DEFAULT_OVERVIEW_PAGE_SIZE) int size) {
+
+        BillingConfigurationOverviewFilter filter = BillingConfigurationOverviewFilter.builder()
+                .approvalStatus(parseEnum(ApprovalStatus.class, approvalStatus, "approvalStatus"))
+                .billingStatus(parseEnum(BillingConfigurationStatus.class, billingStatus, "billingStatus"))
+                .clientId(parseUuid(clientId, "clientId"))
+                .billingTypeId(parseUuid(billingTypeId, "billingTypeId"))
+                .search(isFilterAbsent(search) ? null : search.trim())
+                .sortKey(isFilterAbsent(sort) ? null : sort.trim())
+                .ascending("asc".equalsIgnoreCase(direction))
+                .build();
+
+        PagedResponse<BillingConfigurationSummaryDto> data =
+                billingConfigurationService.getBillingConfigurationOverview(
+                        filter,
+                        Math.max(page, 0),
+                        Math.min(Math.max(size, 1), MAX_OVERVIEW_PAGE_SIZE));
+
+        return ResponseEntity.ok(
+                ApiResponse.<PagedResponse<BillingConfigurationSummaryDto>>builder()
+                        .success(true)
+                        .message("Billing configurations retrieved successfully.")
+                        .data(data)
+                        .build());
+    }
+
+    /**
+     * The overview's KPI counts and filter options, across every configuration -
+     * the numbers the paged list above can no longer supply, since it only ever
+     * returns one page. Fetched once per load, not once per page turn.
+     */
+    @AnyFinanceRole
+    @GetMapping("/overview/stats")
+    public ResponseEntity<ApiResponse<BillingConfigurationOverviewStatsDto>> getBillingConfigurationOverviewStats() {
+
+        return ResponseEntity.ok(
+                ApiResponse.<BillingConfigurationOverviewStatsDto>builder()
+                        .success(true)
+                        .message("Billing configuration overview statistics retrieved successfully.")
+                        .data(billingConfigurationService.getBillingConfigurationOverviewStats())
+                        .build());
+    }
+
+    /** True when the caller left a filter out, blank, or set it to the UI's "ALL". */
+    private static boolean isFilterAbsent(String value) {
+        return value == null || value.isBlank() || "ALL".equalsIgnoreCase(value.trim());
+    }
+
+    private static <E extends Enum<E>> E parseEnum(Class<E> type, String value, String parameterName) {
+        if (isFilterAbsent(value)) {
+            return null;
+        }
+        try {
+            return Enum.valueOf(type, value.trim().toUpperCase());
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException(
+                    "Unsupported " + parameterName + ": " + value);
+        }
+    }
+
+    private static UUID parseUuid(String value, String parameterName) {
+        if (isFilterAbsent(value)) {
+            return null;
+        }
+        try {
+            return UUID.fromString(value.trim());
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException(
+                    "Unsupported " + parameterName + ": " + value);
+        }
     }
 
     @AnyFinanceRole
