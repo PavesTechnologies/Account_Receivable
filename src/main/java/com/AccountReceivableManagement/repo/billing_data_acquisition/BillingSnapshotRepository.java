@@ -101,4 +101,54 @@ public interface BillingSnapshotRepository extends JpaRepository<BillingSnapshot
     java.util.List<Object[]> findPeriodsByProjectIdEndingOnOrAfter(
             @org.springframework.data.repository.query.Param("projectId") Long projectId,
             @org.springframework.data.repository.query.Param("from") LocalDate from);
+
+    /**
+     * The Tax Calculation workspace's Time &amp; Material rows: every snapshot in
+     * one of {@code statuses}, with its tax calculation and its invoice, in one
+     * query.
+     *
+     * <p>Project, client and tax region are joined on their id columns rather
+     * than through a mapped association - {@code BillingSnapshot} stores them as
+     * plain ids, by design, so that reading a snapshot never drags the master
+     * records in. Each join is to-one and every one is a LEFT join: a snapshot
+     * whose project record has since gone, or that has no tax calculation or
+     * invoice yet, must still appear.</p>
+     *
+     * <p>Ordering by period end descending with the snapshot number as the
+     * tiebreaker gives the newest work first and a stable total order.</p>
+     *
+     * <p>{@code snapshotId} is optional: pass null for the whole pipeline, or one
+     * id for that snapshot's row - the detail view needs exactly the same
+     * joined-up row, and should not have to download the list to find it.</p>
+     */
+    @org.springframework.data.jpa.repository.Query(
+            "SELECT new com.AccountReceivableManagement.dto.tax_calculation.TaxPipelineSnapshotDto("
+                    + "s.id, s.snapshotNumber, s.billingConfigurationId, s.projectId, "
+                    + "p.projectName, p.projectCode, s.clientId, c.clientName, "
+                    + "s.billingPeriodStart, s.billingPeriodEnd, s.currencyCode, "
+                    + "COALESCE(tr.taxRegionName, s.taxRegionCode), "
+                    + "s.subtotal, s.totalAmount, s.status, "
+                    + "tc.taxCalculationId, tc.status, tc.taxableAmount, tc.totalTaxAmount, "
+                    + "tc.grandTotal, tc.calculatedAt, "
+                    + "i.invoiceId, i.invoiceNumber) "
+                    + "FROM BillingSnapshot s "
+                    + "LEFT JOIN com.AccountReceivableManagement.entity.project_entity.ProjectMasterReference p "
+                    + "ON p.pmsProjectId = s.projectId "
+                    + "LEFT JOIN com.AccountReceivableManagement.entity.client_entity.Client c "
+                    + "ON c.clientId = s.clientId "
+                    + "LEFT JOIN com.AccountReceivableManagement.entity.projectbilling_config.TaxRegionMaster tr "
+                    + "ON tr.taxRegionId = s.taxRegionId "
+                    + "LEFT JOIN com.AccountReceivableManagement.entity.tax_calculation.TaxCalculation tc "
+                    + "ON tc.billingSnapshotId = s.id "
+                    + "LEFT JOIN com.AccountReceivableManagement.entity.invoice_generation.Invoice i "
+                    + "ON i.billingSnapshotId = s.id "
+                    + "WHERE s.status IN :statuses "
+                    + "AND (:snapshotId IS NULL OR s.id = :snapshotId) "
+                    + "ORDER BY s.billingPeriodEnd DESC, s.snapshotNumber DESC")
+    java.util.List<com.AccountReceivableManagement.dto.tax_calculation.TaxPipelineSnapshotDto> findTaxPipeline(
+            @org.springframework.data.repository.query.Param("statuses")
+            java.util.Collection<
+                    com.AccountReceivableManagement.entity_enums.billing_data_acquisition
+                            .BillingSnapshotStatus> statuses,
+            @org.springframework.data.repository.query.Param("snapshotId") UUID snapshotId);
 }

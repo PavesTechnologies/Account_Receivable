@@ -22,6 +22,20 @@ public interface BillingConfigurationService {
 
     List<BillingConfigurationResponseDto> getAllBillingConfigurations();
 
+    /**
+     * One page of the Project Billing Setup overview list, filtered and sorted
+     * server-side. Rows are the lightweight {@link BillingConfigurationSummaryDto},
+     * not the full configuration.
+     */
+    com.AccountReceivableManagement.dto.centralizeddto.PagedResponse<BillingConfigurationSummaryDto>
+    getBillingConfigurationOverview(
+            BillingConfigurationOverviewFilter filter,
+            int page,
+            int size);
+
+    /** The overview's KPI counts and filter options, across every configuration. */
+    BillingConfigurationOverviewStatsDto getBillingConfigurationOverviewStats();
+
     BillingConfigurationResponseDto updateBillingConfiguration(
             UUID billingConfigurationId,
             BillingConfigurationRequestDto request);

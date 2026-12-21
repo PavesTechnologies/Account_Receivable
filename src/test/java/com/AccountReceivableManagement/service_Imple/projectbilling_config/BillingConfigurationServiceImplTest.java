@@ -48,6 +48,8 @@ import static org.mockito.Mockito.when;
 class BillingConfigurationServiceImplTest {
 
     @Mock private BillingConfigurationRepository billingConfigurationRepository;
+    @Mock private com.AccountReceivableManagement.repo.projectbilling_config
+            .BillingConfigurationOverviewQueryRepository billingConfigurationOverviewQueryRepository;
     @Mock private ClientRepository clientRepository;
     @Mock private ProjectMasterReferenceRepository projectRepository;
     @Mock private BillingTypeMasterRepository billingTypeRepository;
@@ -87,6 +89,7 @@ class BillingConfigurationServiceImplTest {
     void setUp() {
         service = new BillingConfigurationServiceImpl(
                 billingConfigurationRepository,
+                billingConfigurationOverviewQueryRepository,
                 clientRepository,
                 projectRepository,
                 billingTypeRepository,

@@ -228,7 +228,11 @@ class InvoiceFinancialCorrectionServiceImplTest {
                 org.mockito.Mockito.mock(
                         com.AccountReceivableManagement.service_Imple.projectbilling_config.BillingOccurrenceServiceImpl.class),
                 // No applicability override: jurisdictions are compared as in production defaults.
-                new com.AccountReceivableManagement.config.properties.TaxCalculationProperties());
+                new com.AccountReceivableManagement.config.properties.TaxCalculationProperties(),
+                // The workspace listing plays no part in correcting an invoice.
+                org.mockito.Mockito.mock(
+                        com.AccountReceivableManagement.repo.tax_calculation.TaxPipelineQueryRepository.class),
+                new com.AccountReceivableManagement.service_Imple.tax_calculation.TaxPipelineAssembler());
 
         invoiceService = new InvoiceServiceImpl(
                 invoiceRepository,
