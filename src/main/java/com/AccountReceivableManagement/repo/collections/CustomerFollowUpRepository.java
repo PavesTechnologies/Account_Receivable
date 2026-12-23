@@ -12,6 +12,7 @@ import org.springframework.data.repository.query.Param;
 
 import java.time.LocalDate;
 import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -22,6 +23,21 @@ public interface CustomerFollowUpRepository extends JpaRepository<CustomerFollow
     Optional<CustomerFollowUp> findByIdForUpdate(@Param("id") UUID id);
 
     Optional<CustomerFollowUp> findByIdempotencyKey(String idempotencyKey);
+
+    /** The follow-ups of one customer TDS deduction in the given statuses (TDS verification follow-ups). */
+    List<CustomerFollowUp> findByTdsDeductionIdAndStatusIn(UUID tdsDeductionId, Collection<FollowUpStatus> statuses);
+
+    /** Follow-ups of one category in the given statuses due before a date (overdue TDS acceptance reviews). */
+    List<CustomerFollowUp> findByCategoryAndStatusInAndScheduledDateBefore(
+            com.AccountReceivableManagement.entity_enums.collections.FollowUpCategory category,
+            Collection<FollowUpStatus> statuses, java.time.LocalDate date);
+
+    /** TDS verification follow-ups, every filter optional, earliest scheduled first. */
+    @Query("SELECT f FROM CustomerFollowUp f WHERE f.tdsDeductionId IS NOT NULL "
+            + "AND (:clientId IS NULL OR f.clientId = :clientId) AND f.status IN :statuses "
+            + "ORDER BY f.scheduledDate ASC, f.createdAt ASC")
+    List<CustomerFollowUp> findTdsFollowUps(@Param("clientId") UUID clientId,
+                                            @Param("statuses") Collection<FollowUpStatus> statuses);
 
     /** Every filter is optional and applied in the database, including the due-date window; paging is in SQL. */
     @Query("SELECT f FROM CustomerFollowUp f WHERE (:clientId IS NULL OR f.clientId = :clientId) "

@@ -54,7 +54,50 @@ public enum FinancialAction {
     PAYMENT_APPROVAL("approve or reject payments and payment reversals", ArRoles.FINANCE_MANAGER),
 
     /** Reverse a posted payment (returned / recorded in error). */
-    PAYMENT_REVERSAL("reverse posted payments", ArRoles.FINANCE_MANAGER, ArRoles.FINANCE_EXECUTIVE);
+    PAYMENT_REVERSAL("reverse posted payments", ArRoles.FINANCE_MANAGER, ArRoles.FINANCE_EXECUTIVE),
+
+    /**
+     * Create and edit tax configuration drafts (TDS sections, GST registrations, SAC codes, GST rates, LUTs, customer
+     * tax profiles) and upload their documents. Nothing created this way is used until a Finance Manager approves it.
+     */
+    TAX_CONFIGURATION_MAINTENANCE("maintain tax configuration", ArRoles.FINANCE_MANAGER, ArRoles.FINANCE_EXECUTIVE),
+
+    /** Approve or reject tax configuration and verify LUTs - maker-checker applies. */
+    TAX_CONFIGURATION_APPROVAL("approve or reject tax configuration", ArRoles.FINANCE_MANAGER),
+
+    /** Record a customer TDS deduction against an invoice (with or without a bank receipt). */
+    TDS_SETTLEMENT("record customer TDS deductions", ArRoles.FINANCE_MANAGER, ArRoles.FINANCE_EXECUTIVE),
+
+    /**
+     * Accept a customer TDS claim (it then settles the invoice) or reject it - maker-checker applies. Used when
+     * {@code ar.tax-compliance.tds-acceptance-required=true}.
+     */
+    TDS_ACCEPTANCE("accept or reject customer TDS claims", ArRoles.FINANCE_MANAGER),
+
+    /** Reverse a recorded customer TDS deduction. */
+    TDS_REVERSAL("reverse customer TDS deductions", ArRoles.FINANCE_MANAGER, ArRoles.FINANCE_EXECUTIVE),
+
+    /** Link Form 16A certificates, import Form 26AS / AIS and reconcile TDS receivable. */
+    TDS_RECONCILIATION("reconcile customer TDS receivable", ArRoles.FINANCE_MANAGER, ArRoles.FINANCE_EXECUTIVE),
+
+    /** Prepare and validate GST return data (GSTR-1) from approved invoices. */
+    GST_RETURN_PREPARATION("prepare GST returns", ArRoles.FINANCE_MANAGER, ArRoles.FINANCE_EXECUTIVE),
+
+    /** Record that a validated GST return was filed (ARN) - the filing decision belongs to the manager. */
+    GST_RETURN_FILING("record GST return filing", ArRoles.FINANCE_MANAGER),
+
+    /** Raise a credit note, debit note or write-off request (effective only once approved). */
+    RECEIVABLE_ADJUSTMENT("raise credit notes, debit notes and write-offs", ArRoles.FINANCE_MANAGER,
+            ArRoles.FINANCE_EXECUTIVE),
+
+    /** Approve, reject or cancel credit notes, debit notes and write-offs - maker-checker applies. */
+    RECEIVABLE_ADJUSTMENT_APPROVAL("approve credit notes, debit notes and write-offs", ArRoles.FINANCE_MANAGER),
+
+    /** Create, edit, submit and reopen exchange rates (reference-data maintenance is Finance Executive work, RBAC D5). */
+    EXCHANGE_RATE_MAINTENANCE("maintain exchange rates", ArRoles.FINANCE_EXECUTIVE),
+
+    /** Approve, reject or deactivate exchange rates - maker-checker applies. */
+    EXCHANGE_RATE_APPROVAL("approve or reject exchange rates", ArRoles.FINANCE_MANAGER);
 
     private final String description;
     private final List<String> defaultRoles;
@@ -88,6 +131,18 @@ public enum FinancialAction {
             case PAYMENT_RECORDING -> authorization.getPaymentRecordingAuthorities();
             case PAYMENT_APPROVAL -> authorization.getPaymentApprovalAuthorities();
             case PAYMENT_REVERSAL -> authorization.getPaymentReversalAuthorities();
+            case TAX_CONFIGURATION_MAINTENANCE -> authorization.getTaxConfigurationMaintenanceAuthorities();
+            case TAX_CONFIGURATION_APPROVAL -> authorization.getTaxConfigurationApprovalAuthorities();
+            case TDS_SETTLEMENT -> authorization.getTdsSettlementAuthorities();
+            case TDS_ACCEPTANCE -> authorization.getTdsAcceptanceAuthorities();
+            case TDS_REVERSAL -> authorization.getTdsReversalAuthorities();
+            case TDS_RECONCILIATION -> authorization.getTdsReconciliationAuthorities();
+            case GST_RETURN_PREPARATION -> authorization.getGstReturnPreparationAuthorities();
+            case GST_RETURN_FILING -> authorization.getGstReturnFilingAuthorities();
+            case RECEIVABLE_ADJUSTMENT -> authorization.getReceivableAdjustmentAuthorities();
+            case RECEIVABLE_ADJUSTMENT_APPROVAL -> authorization.getReceivableAdjustmentApprovalAuthorities();
+            case EXCHANGE_RATE_MAINTENANCE -> authorization.getExchangeRateMaintenanceAuthorities();
+            case EXCHANGE_RATE_APPROVAL -> authorization.getExchangeRateApprovalAuthorities();
         };
     }
 }

@@ -227,12 +227,26 @@ class InvoiceFinancialCorrectionServiceImplTest {
                 billingConfigurationRepository,
                 org.mockito.Mockito.mock(
                         com.AccountReceivableManagement.service_Imple.projectbilling_config.BillingOccurrenceServiceImpl.class),
-                // No applicability override: jurisdictions are compared as in production defaults.
-                new com.AccountReceivableManagement.config.properties.TaxCalculationProperties(),
                 // The workspace listing plays no part in correcting an invoice.
                 org.mockito.Mockito.mock(
                         com.AccountReceivableManagement.repo.tax_calculation.TaxPipelineQueryRepository.class),
                 new com.AccountReceivableManagement.service_Imple.tax_calculation.TaxPipelineAssembler());
+        // A GST configuration is taxed from the GST determination: an intra-state supply at the configured 9% + 9%.
+        com.AccountReceivableManagement.service_Imple.tax_compliance.GstDeterminationService gstDetermination =
+                org.mockito.Mockito.mock(com.AccountReceivableManagement.service_Imple.tax_compliance.GstDeterminationService.class);
+        org.mockito.Mockito.lenient().when(gstDetermination.determineForSupply(
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination(
+                        LocalDate.of(2026, 7, 31),
+                        com.AccountReceivableManagement.entity.tax_compliance.CompanyGstRegistration.builder().build(),
+                        com.AccountReceivableManagement.entity.tax_compliance.CustomerTaxProfile.builder().build(),
+                        com.AccountReceivableManagement.entity_enums.tax_compliance.GstTreatment.INTRA_STATE,
+                        com.AccountReceivableManagement.entity_enums.tax_compliance.GstSupplyCategory.B2B, "29",
+                        "Karnataka", "998314", null, null, new BigDecimal("9"), new BigDecimal("9"), BigDecimal.ZERO,
+                        BigDecimal.ZERO, java.util.List.of()));
+        taxCalculationService.setGstDeterminationService(gstDetermination,
+                new com.AccountReceivableManagement.config.properties.TaxComplianceProperties());
 
         invoiceService = new InvoiceServiceImpl(
                 invoiceRepository,

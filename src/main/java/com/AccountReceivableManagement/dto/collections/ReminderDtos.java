@@ -111,7 +111,28 @@ public final class ReminderDtos {
                                   ReminderEnums.IneligibleReason ineligibleReason, long remindersSent,
                                   LocalDateTime lastReminderAt, LocalDate nextReminderDate,
                                   PromiseStatus commitmentStatus, LocalDate commitmentNextDate,
-                                  ReminderEnums.EscalationStatus escalationStatus) {
+                                  ReminderEnums.EscalationStatus escalationStatus,
+                                  // additive. outstandingAmount stays the accounting outstanding (Payment Tracking);
+                                  // tdsClaimUnderReview = evidenced customer TDS claims awaiting Finance acceptance
+                                  // (still outstanding, but no ordinary reminder asks for them); remindableAmount =
+                                  // outstandingAmount - tdsClaimUnderReview, what a payment reminder asks for.
+                                  BigDecimal tdsClaimUnderReview, BigDecimal remindableAmount) {
+
+        /** Without the TDS claim split (the contract before reminder suppression for claims under review). */
+        public EligibleInvoice(UUID invoiceId, String invoiceNumber, UUID customerId, String customerName,
+                               String recipient, String currency, BigDecimal invoiceAmount,
+                               BigDecimal outstandingAmount, String paymentStatus, LocalDate invoiceDate,
+                               LocalDate dueDate, long daysOverdue, ReminderEnums.ReminderStage stage,
+                               Integer currentRuleOffsetDays, boolean eligible,
+                               ReminderEnums.IneligibleReason ineligibleReason, long remindersSent,
+                               LocalDateTime lastReminderAt, LocalDate nextReminderDate,
+                               PromiseStatus commitmentStatus, LocalDate commitmentNextDate,
+                               ReminderEnums.EscalationStatus escalationStatus) {
+            this(invoiceId, invoiceNumber, customerId, customerName, recipient, currency, invoiceAmount,
+                    outstandingAmount, paymentStatus, invoiceDate, dueDate, daysOverdue, stage, currentRuleOffsetDays,
+                    eligible, ineligibleReason, remindersSent, lastReminderAt, nextReminderDate, commitmentStatus,
+                    commitmentNextDate, escalationStatus, BigDecimal.ZERO, outstandingAmount);
+        }
     }
 
     /** Invoice-wise reminder history and current status. */

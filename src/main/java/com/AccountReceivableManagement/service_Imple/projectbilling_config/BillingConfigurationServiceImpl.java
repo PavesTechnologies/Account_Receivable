@@ -245,6 +245,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
             configuration.setBillingFrequency(billingFrequency);
         }
         configuration.setTaxRegion(taxRegion);
+        configuration.setSacCode(requireApprovedSac(request.getSacCode()));
 
         configuration.setBillingContext(billingContext);
         configuration.setProductName(request.getProductName());
@@ -863,6 +864,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                                 ? configuration.getTaxRegion().getTaxRegionName()
                                 : null)
 
+                .sacCode(configuration.getSacCode())
                 .taxRegionCode(
                         configuration.getTaxRegion() != null
                                 ? configuration.getTaxRegion().getTaxRegionCode()
@@ -1528,6 +1530,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
             configuration.setBillingFrequency(billingFrequency);
         }
         configuration.setTaxRegion(taxRegion);
+        configuration.setSacCode(requireApprovedSac(request.getSacCode()));
 
         configuration.setExpenseBillingEligible(
                 request.getExpenseBillingEligible());
@@ -2101,6 +2104,10 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                     taxRegion);
         }
 
+        if (request.getSacCode() != null) {
+            configuration.setSacCode(requireApprovedSac(request.getSacCode()));
+        }
+
         // =========================================================
         // CURRENCY
         // =========================================================
@@ -2233,6 +2240,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         clone.setPaymentTerm(original.getPaymentTerm());
         clone.setBillingFrequency(original.getBillingFrequency());
         clone.setTaxRegion(original.getTaxRegion());
+        clone.setSacCode(original.getSacCode());
         clone.setContractValue(original.getContractValue());
         clone.setExpenseBillingEligible(original.getExpenseBillingEligible());
         clone.setEffectiveFrom(original.getEffectiveFrom());
@@ -2725,4 +2733,30 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                 contractValue);
     }
 
+
+    // =========================================================
+    // PROJECT-LEVEL SAC (GST / TDS compliance)
+    // =========================================================
+
+    /** Optional: validates a selected SAC against the approved SAC master. Setter-injected (absent in older tests). */
+    private com.AccountReceivableManagement.service_Imple.tax_compliance.TaxComplianceConfigurationService
+            taxComplianceConfigurationService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setTaxComplianceConfigurationService(
+            com.AccountReceivableManagement.service_Imple.tax_compliance.TaxComplianceConfigurationService service) {
+        this.taxComplianceConfigurationService = service;
+    }
+
+    /** Null/blank = no project SAC; otherwise it must be an approved, active SAC of the tax master. */
+    private String requireApprovedSac(String sacCode) {
+        if (sacCode == null || sacCode.isBlank()) {
+            return null;
+        }
+        String code = sacCode.trim();
+        if (taxComplianceConfigurationService != null) {
+            taxComplianceConfigurationService.requireApprovedSac(code);
+        }
+        return code;
+    }
 }

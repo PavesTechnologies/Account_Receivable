@@ -44,6 +44,10 @@ public class BillingConfigurationRequestDto {
     @NotNull(message = "Tax Region is required.")
     private UUID taxRegionId;
 
+    /** Optional project-level SAC (4-8 digits) of an approved SAC in the tax master. */
+    @jakarta.validation.constraints.Pattern(regexp = "^[0-9]{4,8}$", message = "SAC must be 4 to 8 digits.")
+    private String sacCode;
+
     private PricingModel pricingModel;
 
     @NotNull(message = "Invoice Generation Type is required.")

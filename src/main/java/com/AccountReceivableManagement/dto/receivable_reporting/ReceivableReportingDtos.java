@@ -29,11 +29,51 @@ public final class ReceivableReportingDtos {
                                BigDecimal invoiceAmount, BigDecimal allocatedAmount, BigDecimal outstandingAmount,
                                long daysOverdue, ReceivableAging.Bucket agingBucket, String currency,
                                InvoiceStatus invoiceStatus, PaymentDtos.InvoicePaymentStatus paymentStatus,
-                               LocalDate lastPaymentDate) {
+                               LocalDate lastPaymentDate, BigDecimal tdsSettledAmount,
+                               BigDecimal adjustmentAmount, BigDecimal tdsPendingVerificationAmount,
+                               BigDecimal tdsReconciledAmount) {
         /*
          * lastPaymentDate (Phase 7, additive): the latest customer payment date among the allocations in effect on the
          * reporting date; null when nothing is applied.
+         * tdsSettledAmount (GST/TDS, additive): customer TDS deductions in effect on the reporting date. allocatedAmount
+         * stays bank/cash only.
+         * adjustmentAmount (additive): net effect of approved credit notes and write-offs minus debit notes on the
+         * reporting date. outstandingAmount = invoiceAmount - allocatedAmount - tdsSettledAmount - adjustmentAmount.
+         * tdsPendingVerificationAmount + tdsReconciledAmount = tdsSettledAmount (additive): the accepted TDS split by
+         * tax-evidence state. Neither is ever part of outstandingAmount, so accepted TDS never ages as overdue cash.
          */
+        public AgingInvoice(UUID invoiceId, String invoiceNumber, UUID customerId, String customerName,
+                            LocalDate invoiceDate, LocalDate dueDate, boolean dueDateMissing,
+                            BigDecimal invoiceAmount, BigDecimal allocatedAmount, BigDecimal outstandingAmount,
+                            long daysOverdue, ReceivableAging.Bucket agingBucket, String currency,
+                            InvoiceStatus invoiceStatus, PaymentDtos.InvoicePaymentStatus paymentStatus,
+                            LocalDate lastPaymentDate, BigDecimal tdsSettledAmount, BigDecimal adjustmentAmount) {
+            this(invoiceId, invoiceNumber, customerId, customerName, invoiceDate, dueDate, dueDateMissing, invoiceAmount,
+                    allocatedAmount, outstandingAmount, daysOverdue, agingBucket, currency, invoiceStatus, paymentStatus,
+                    lastPaymentDate, tdsSettledAmount, adjustmentAmount, tdsSettledAmount, BigDecimal.ZERO);
+        }
+
+        public AgingInvoice(UUID invoiceId, String invoiceNumber, UUID customerId, String customerName,
+                            LocalDate invoiceDate, LocalDate dueDate, boolean dueDateMissing,
+                            BigDecimal invoiceAmount, BigDecimal allocatedAmount, BigDecimal outstandingAmount,
+                            long daysOverdue, ReceivableAging.Bucket agingBucket, String currency,
+                            InvoiceStatus invoiceStatus, PaymentDtos.InvoicePaymentStatus paymentStatus,
+                            LocalDate lastPaymentDate, BigDecimal tdsSettledAmount) {
+            this(invoiceId, invoiceNumber, customerId, customerName, invoiceDate, dueDate, dueDateMissing, invoiceAmount,
+                    allocatedAmount, outstandingAmount, daysOverdue, agingBucket, currency, invoiceStatus, paymentStatus,
+                    lastPaymentDate, tdsSettledAmount, BigDecimal.ZERO);
+        }
+
+        public AgingInvoice(UUID invoiceId, String invoiceNumber, UUID customerId, String customerName,
+                            LocalDate invoiceDate, LocalDate dueDate, boolean dueDateMissing,
+                            BigDecimal invoiceAmount, BigDecimal allocatedAmount, BigDecimal outstandingAmount,
+                            long daysOverdue, ReceivableAging.Bucket agingBucket, String currency,
+                            InvoiceStatus invoiceStatus, PaymentDtos.InvoicePaymentStatus paymentStatus,
+                            LocalDate lastPaymentDate) {
+            this(invoiceId, invoiceNumber, customerId, customerName, invoiceDate, dueDate, dueDateMissing, invoiceAmount,
+                    allocatedAmount, outstandingAmount, daysOverdue, agingBucket, currency, invoiceStatus, paymentStatus,
+                    lastPaymentDate, BigDecimal.ZERO);
+        }
     }
 
     /** Outstanding per aging bucket for one currency. */
@@ -59,7 +99,11 @@ public final class ReceivableReportingDtos {
 
     // ------------------------------------------------------------------ ledger
 
-    public enum LedgerTransactionType { INVOICE_GENERATED, PAYMENT_ALLOCATED, PAYMENT_UNALLOCATED, PAYMENT_REVERSED }
+    /** TDS_DEDUCTED credits the customer (TDS settles the invoice); TDS_REVERSED debits it back. */
+    public enum LedgerTransactionType {
+        INVOICE_GENERATED, PAYMENT_ALLOCATED, PAYMENT_UNALLOCATED, PAYMENT_REVERSED, TDS_DEDUCTED, TDS_REVERSED,
+        CREDIT_NOTE, DEBIT_NOTE, WRITE_OFF, ADJUSTMENT_CANCELLED
+    }
 
     /**
      * One ledger line. Sign convention: debit increases what the customer owes (invoice, undone allocation), credit
@@ -85,7 +129,43 @@ public final class ReceivableReportingDtos {
     public record LedgerCurrencySummary(String currency, BigDecimal totalInvoiced, BigDecimal totalPostedAllocated,
                                         BigDecimal totalOutstanding, BigDecimal totalUnappliedCash,
                                         long openInvoices, long partiallyPaidInvoices, long fullyPaidInvoices,
-                                        long overdueInvoices, LocalDateTime lastTransactionDate) {
+                                        long overdueInvoices, LocalDateTime lastTransactionDate,
+                                        BigDecimal totalTdsSettled, BigDecimal totalAdjustments,
+                                        BigDecimal totalTdsPendingVerification, BigDecimal totalTdsReconciled,
+                                        BigDecimal totalTdsPendingAcceptance) {
+        /*
+         * Additive TDS split: totalTdsSettled (accepted TDS, never in totalOutstanding) = totalTdsPendingVerification +
+         * totalTdsReconciled. totalTdsPendingAcceptance: customer claims Finance has not accepted yet - still owed, so
+         * still inside totalOutstanding.
+         */
+        public LedgerCurrencySummary(String currency, BigDecimal totalInvoiced, BigDecimal totalPostedAllocated,
+                                     BigDecimal totalOutstanding, BigDecimal totalUnappliedCash,
+                                     long openInvoices, long partiallyPaidInvoices, long fullyPaidInvoices,
+                                     long overdueInvoices, LocalDateTime lastTransactionDate,
+                                     BigDecimal totalTdsSettled, BigDecimal totalAdjustments) {
+            this(currency, totalInvoiced, totalPostedAllocated, totalOutstanding, totalUnappliedCash, openInvoices,
+                    partiallyPaidInvoices, fullyPaidInvoices, overdueInvoices, lastTransactionDate, totalTdsSettled,
+                    totalAdjustments, totalTdsSettled, BigDecimal.ZERO, BigDecimal.ZERO);
+        }
+
+        public LedgerCurrencySummary(String currency, BigDecimal totalInvoiced, BigDecimal totalPostedAllocated,
+                                     BigDecimal totalOutstanding, BigDecimal totalUnappliedCash,
+                                     long openInvoices, long partiallyPaidInvoices, long fullyPaidInvoices,
+                                     long overdueInvoices, LocalDateTime lastTransactionDate, BigDecimal totalTdsSettled) {
+            this(currency, totalInvoiced, totalPostedAllocated, totalOutstanding, totalUnappliedCash, openInvoices,
+                    partiallyPaidInvoices, fullyPaidInvoices, overdueInvoices, lastTransactionDate, totalTdsSettled,
+                    BigDecimal.ZERO);
+        }
+
+        /* totalPostedAllocated is bank/cash; totalTdsSettled (additive) the TDS receivable settling invoices. */
+        public LedgerCurrencySummary(String currency, BigDecimal totalInvoiced, BigDecimal totalPostedAllocated,
+                                     BigDecimal totalOutstanding, BigDecimal totalUnappliedCash,
+                                     long openInvoices, long partiallyPaidInvoices, long fullyPaidInvoices,
+                                     long overdueInvoices, LocalDateTime lastTransactionDate) {
+            this(currency, totalInvoiced, totalPostedAllocated, totalOutstanding, totalUnappliedCash, openInvoices,
+                    partiallyPaidInvoices, fullyPaidInvoices, overdueInvoices, lastTransactionDate, BigDecimal.ZERO,
+                    BigDecimal.ZERO);
+        }
     }
 
     /**
@@ -109,7 +189,39 @@ public final class ReceivableReportingDtos {
                                                 BigDecimal collectionRatePercent, BigDecimal dsoDays,
                                                 long invoicesSettled, BigDecimal averageDaysToPay,
                                                 BigDecimal medianDaysToPay, long invoicesDue,
-                                                long invoicesPaidByDueDate, BigDecimal paidByDueDatePercent) {
+                                                long invoicesPaidByDueDate, BigDecimal paidByDueDatePercent,
+                                                BigDecimal tdsApplied, BigDecimal adjustmentsApplied) {
+        /* adjustmentsApplied (additive): net credit notes + write-offs - debit notes approved (less cancelled) in the period. */
+        public CurrencyCollectionPerformance(String currency, BigDecimal openingReceivables, BigDecimal invoiced,
+                                             BigDecimal cashCollected, long paymentsCollected,
+                                             BigDecimal cashApplied, BigDecimal closingReceivables,
+                                             BigDecimal collectionRatePercent, BigDecimal dsoDays,
+                                             long invoicesSettled, BigDecimal averageDaysToPay,
+                                             BigDecimal medianDaysToPay, long invoicesDue,
+                                             long invoicesPaidByDueDate, BigDecimal paidByDueDatePercent,
+                                             BigDecimal tdsApplied) {
+            this(currency, openingReceivables, invoiced, cashCollected, paymentsCollected, cashApplied,
+                    closingReceivables, collectionRatePercent, dsoDays, invoicesSettled, averageDaysToPay,
+                    medianDaysToPay, invoicesDue, invoicesPaidByDueDate, paidByDueDatePercent, tdsApplied,
+                    BigDecimal.ZERO);
+        }
+
+        /*
+         * tdsApplied (additive): customer TDS settled in the period minus TDS reversed in it. cashApplied keeps its
+         * agreed cash-only definition, so opening + invoiced - cashApplied - tdsApplied = closing.
+         */
+        public CurrencyCollectionPerformance(String currency, BigDecimal openingReceivables, BigDecimal invoiced,
+                                             BigDecimal cashCollected, long paymentsCollected,
+                                             BigDecimal cashApplied, BigDecimal closingReceivables,
+                                             BigDecimal collectionRatePercent, BigDecimal dsoDays,
+                                             long invoicesSettled, BigDecimal averageDaysToPay,
+                                             BigDecimal medianDaysToPay, long invoicesDue,
+                                             long invoicesPaidByDueDate, BigDecimal paidByDueDatePercent) {
+            this(currency, openingReceivables, invoiced, cashCollected, paymentsCollected, cashApplied,
+                    closingReceivables, collectionRatePercent, dsoDays, invoicesSettled, averageDaysToPay,
+                    medianDaysToPay, invoicesDue, invoicesPaidByDueDate, paidByDueDatePercent, BigDecimal.ZERO,
+                    BigDecimal.ZERO);
+        }
     }
 
     public record CollectionPerformance(LocalDate fromDate, LocalDate toDate, long daysInPeriod, UUID customerId,

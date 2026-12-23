@@ -17,7 +17,8 @@ import java.util.regex.Pattern;
 final class ReminderTemplates {
 
     static final List<String> PLACEHOLDERS = List.of("customerName", "invoiceNumber", "invoiceDate", "dueDate",
-            "currency", "invoiceAmount", "paidAmount", "outstandingAmount", "daysOverdue", "daysUntilDue");
+            "currency", "invoiceAmount", "paidAmount", "outstandingAmount", "daysOverdue", "daysUntilDue",
+            "tdsClaimUnderReview");
 
     private static final Pattern FIELD = Pattern.compile("\\{\\{\\s*([A-Za-z]+)\\s*}}");
 

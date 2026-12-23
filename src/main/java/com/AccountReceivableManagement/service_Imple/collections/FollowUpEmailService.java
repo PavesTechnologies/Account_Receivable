@@ -185,6 +185,11 @@ public class FollowUpEmailService {
                              Actor actor) {
         CustomerFollowUp f = followUpRepository.findByIdForUpdate(followUpId)
                 .orElseThrow(() -> new GlobalExceptionHandler.ResourceNotFoundException("Follow-up not found."));
+        if (f.getCategory() == com.AccountReceivableManagement.entity_enums.collections.FollowUpCategory.TDS_ACCEPTANCE_REVIEW) {
+            // the customer is not chased while Finance reviews its TDS claim (no reminder for the claimed amount)
+            throw new GlobalExceptionHandler.ValidationException("This is an internal Finance task (review of a customer "
+                    + "TDS claim); no customer email is sent from it. Accept or reject the claim instead.");
+        }
 
         // Idempotent replay: the first result, re-attempted only if that attempt FAILED.
         CustomerFollowUpCommunication previous = key != null ? communicationRepository.findByIdempotencyKey(key).orElse(null) : null;

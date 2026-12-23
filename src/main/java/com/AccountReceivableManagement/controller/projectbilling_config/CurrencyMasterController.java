@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 import java.util.UUID;
+import com.AccountReceivableManagement.security.AnyFinanceRole;
 import com.AccountReceivableManagement.security.ExecutiveOnly;
 
 @RestController
@@ -77,13 +78,31 @@ public class CurrencyMasterController {
         );
     }
 
-    @ExecutiveOnly
+    /**
+     * Active currencies. Readable by both finance roles: the Finance Manager's exchange-rate approval screen loads its
+     * currency dropdown from here. Every write stays Finance Executive only.
+     */
+    @AnyFinanceRole
     @GetMapping("/active")
     public ResponseEntity<List<CurrencyResponseDto>> getActiveCurrencies() {
 
         return ResponseEntity.ok(
                 currencyService.getActiveCurrencies()
         );
+    }
+
+    /**
+     * Reactivates a deactivated currency: the same record (same {@code currencyId}, code, name and history) becomes
+     * active again; nothing is created. 400 if it is already active, 404 for an unknown id.
+     */
+    @ExecutiveOnly
+    @PostMapping("/{currencyId}/reactivate")
+    public ResponseEntity<ApiResponse<CurrencyResponseDto>> reactivateCurrency(@PathVariable UUID currencyId) {
+        return ResponseEntity.ok(ApiResponse.<CurrencyResponseDto>builder()
+                .success(true)
+                .message("Currency reactivated successfully.")
+                .data(currencyService.reactivateCurrency(currencyId))
+                .build());
     }
 
     @ExecutiveOnly

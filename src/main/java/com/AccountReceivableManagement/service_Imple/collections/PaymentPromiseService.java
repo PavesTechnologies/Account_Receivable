@@ -503,7 +503,8 @@ public class PaymentPromiseService {
     /** Posted allocations already on the invoice - recorded at creation for information ({@code baselineAllocated}). */
     private BigDecimal currentAllocated(UUID receivableId) {
         BigDecimal sum = allocationRepository.sumPostedByReceivable(receivableId);
-        return sum != null ? sum : BigDecimal.ZERO;
+        BigDecimal tds = allocationRepository.sumActiveTdsByReceivable(receivableId);
+        return (sum != null ? sum : BigDecimal.ZERO).add(tds != null ? tds : BigDecimal.ZERO);
     }
 
     private Map<UUID, List<Posted>> posted(Collection<UUID> receivableIds) {
@@ -515,6 +516,14 @@ public class PaymentPromiseService {
         for (Object[] row : allocationRepository.findPostedByReceivables(ids)) {
             result.computeIfAbsent((UUID) row[0], k -> new ArrayList<>()).add(new Posted((UUID) row[4],
                     (BigDecimal) row[1], (LocalDateTime) row[2], (LocalDate) row[3]));
+        }
+        // Customer TDS deducted from the promised amount settles it as cash does (received on the deduction date).
+        List<Object[]> tds = allocationRepository.findActiveTdsByReceivables(ids);
+        if (tds != null) {
+            for (Object[] row : tds) {
+                result.computeIfAbsent((UUID) row[0], k -> new ArrayList<>()).add(new Posted((UUID) row[4],
+                        (BigDecimal) row[1], (LocalDateTime) row[2], (LocalDate) row[3]));
+            }
         }
         return result;
     }
