@@ -37,4 +37,16 @@ public class ApiResponse<T> {
                 .message(message)
                 .build();
     }
+
+    /**
+     * A failure that still carries a payload: nothing was created, and {@code data} says - in structured
+     * form rather than only in {@code message} - what stood in the way, so a UI can render it.
+     */
+    public static <T> ApiResponse<T> failure(String message, T data) {
+        return ApiResponse.<T>builder()
+                .success(false)
+                .message(message)
+                .data(data)
+                .build();
+    }
 }

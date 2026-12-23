@@ -25,6 +25,7 @@ import com.AccountReceivableManagement.repo.projectbilling_config.BillingSchedul
 import com.AccountReceivableManagement.repo.projectbilling_config.TaxConfigurationRepository;
 import com.AccountReceivableManagement.repo.projectbilling_config.TaxRegionMasterRepository;
 import com.AccountReceivableManagement.repo.tax_calculation.TaxCalculationRepository;
+import com.AccountReceivableManagement.repo.tax_calculation.TaxPipelineQueryRepository;
 import com.AccountReceivableManagement.service_Imple.projectbilling_config.BillingOccurrenceServiceImpl;
 import com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination;
 import com.AccountReceivableManagement.service_Imple.tax_compliance.GstDeterminationService;
@@ -71,7 +72,8 @@ class TaxCalculationGstDeterminationTest {
         BillingConfigurationRepository billingConfigurations = mock(BillingConfigurationRepository.class);
         service = new TaxCalculationServiceImpl(calculations, snapshots, mock(BillingScheduleRepository.class),
                 configurations, mock(TaxRegionMasterRepository.class), billingConfigurations,
-                mock(BillingOccurrenceServiceImpl.class));
+                mock(BillingOccurrenceServiceImpl.class), mock(TaxPipelineQueryRepository.class),
+                new TaxPipelineAssembler());
         determination = mock(GstDeterminationService.class);
         service.setGstDeterminationService(determination, new TaxComplianceProperties());
 

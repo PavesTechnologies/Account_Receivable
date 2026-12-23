@@ -54,16 +54,41 @@ public class BillingOccurrenceController {
         return ResponseEntity.ok(mapToResponse(schedule));
     }
 
+    /**
+     * The occurrence listing.
+     *
+     * <p>{@code periodStatus} may be repeated ({@code ?periodStatus=SCHEDULED&periodStatus=TAX_PENDING}):
+     * a caller that wants several statuses - the Tax Calculation workspace wants
+     * three - gets them in one request instead of one request per status, and the
+     * rows come back with their configuration already loaded.</p>
+     */
     @ExecutiveOnly
     @GetMapping
     public ResponseEntity<List<BillingOccurrenceResponseDto>> getOccurrences(
             @RequestParam(required = false) UUID billingConfigurationId,
             @RequestParam(required = false) UUID recurringConfigurationId,
-            @RequestParam(required = false) BillingPeriodStatus periodStatus,
+            @RequestParam(name = "periodStatus", required = false) List<BillingPeriodStatus> periodStatuses,
             @RequestParam(required = false) BillingPeriodStatus taxStatus,
             @RequestParam(required = false) LocalDate billingDateBefore,
             @RequestParam(required = false) LocalDate billingDateAfter,
             @RequestParam(required = false) BillingOccurrenceView view) {
+
+        // Several period statuses without any other narrowing filter: the one
+        // query this endpoint exists to serve, answered from a single fetch-joined
+        // read. Every other combination keeps its existing single-status path.
+        if (periodStatuses != null && periodStatuses.size() > 1
+                && billingConfigurationId == null && recurringConfigurationId == null
+                && taxStatus == null) {
+
+            List<BillingSchedule> matches = billingScheduleRepository
+                    .findActiveByPeriodStatusInWithDisplayFields(new java.util.LinkedHashSet<>(periodStatuses));
+
+            return ResponseEntity.ok(
+                    mapToResponses(applyRemainingFilters(matches, billingDateBefore, billingDateAfter, taxStatus, view)));
+        }
+
+        BillingPeriodStatus periodStatus =
+                periodStatuses == null || periodStatuses.isEmpty() ? null : periodStatuses.get(0);
 
         List<BillingSchedule> schedules;
 
@@ -122,7 +147,18 @@ public class BillingOccurrenceController {
                     "At least one filter parameter is required");
         }
 
-        // Apply date range filter if provided
+        return ResponseEntity.ok(
+                mapToResponses(applyRemainingFilters(schedules, billingDateBefore, billingDateAfter, taxStatus, view)));
+    }
+
+    /** The in-memory filters both query paths above share, in the same order as before. */
+    private List<BillingSchedule> applyRemainingFilters(
+            List<BillingSchedule> schedules,
+            LocalDate billingDateBefore,
+            LocalDate billingDateAfter,
+            BillingPeriodStatus taxStatus,
+            BillingOccurrenceView view) {
+
         if (billingDateAfter != null) {
             schedules = schedules.stream()
                     .filter(s -> s.getBillingDate() != null && !s.getBillingDate().isBefore(billingDateAfter))
@@ -143,9 +179,37 @@ public class BillingOccurrenceController {
                     .collect(Collectors.toList());
         }
 
-        return ResponseEntity.ok(schedules.stream()
-                .map(this::mapToResponse)
-                .collect(Collectors.toList()));
+        return schedules;
+    }
+
+    /**
+     * Maps a whole listing, reading every row's tax calculation in one query
+     * rather than one per row.
+     */
+    private List<BillingOccurrenceResponseDto> mapToResponses(List<BillingSchedule> schedules) {
+        if (schedules.isEmpty()) {
+            return List.of();
+        }
+
+        java.util.Map<UUID, com.AccountReceivableManagement.entity.tax_calculation.TaxCalculation> taxByScheduleId =
+                taxCalculationRepository
+                        .findAllByBillingScheduleIdInWithComponents(
+                                schedules.stream()
+                                        .map(BillingSchedule::getBillingScheduleId)
+                                        .collect(Collectors.toSet()))
+                        .stream()
+                        .collect(Collectors.toMap(
+                                com.AccountReceivableManagement.entity.tax_calculation.TaxCalculation
+                                        ::getBillingScheduleId,
+                                tc -> tc,
+                                (first, second) -> first));
+
+        return schedules.stream()
+                .map(schedule -> mapToResponse(
+                        schedule,
+                        java.util.Optional.ofNullable(
+                                taxByScheduleId.get(schedule.getBillingScheduleId()))))
+                .collect(Collectors.toList());
     }
 
     @AnyFinanceRole
@@ -205,7 +269,21 @@ public class BillingOccurrenceController {
                 && Boolean.TRUE.equals(schedule.getBillingConfiguration().getManuallyDeactivated());
     }
 
+    /** One occurrence, reading its tax calculation itself - for the single-occurrence endpoints. */
     private BillingOccurrenceResponseDto mapToResponse(BillingSchedule schedule) {
+        return mapToResponse(
+                schedule,
+                taxCalculationRepository.findByBillingScheduleId(schedule.getBillingScheduleId()));
+    }
+
+    /**
+     * One occurrence, with its tax calculation supplied by the caller so a listing
+     * can read them all in one query.
+     */
+    private BillingOccurrenceResponseDto mapToResponse(
+            BillingSchedule schedule,
+            java.util.Optional<com.AccountReceivableManagement.entity.tax_calculation.TaxCalculation> taxCalculationOfSchedule) {
+
         BillingOccurrenceResponseDto.BillingOccurrenceResponseDtoBuilder builder = BillingOccurrenceResponseDto.builder()
                 .billingScheduleId(schedule.getBillingScheduleId())
                 .periodNumber(schedule.getPeriodNumber())
@@ -238,7 +316,7 @@ public class BillingOccurrenceController {
         }
 
         // Include tax calculation details if available
-        taxCalculationRepository.findByBillingScheduleId(schedule.getBillingScheduleId())
+        taxCalculationOfSchedule
                 .ifPresent(taxCalculation -> {
                     builder.taxCalculationId(taxCalculation.getTaxCalculationId())
                             .taxCalculationStatus(taxCalculation.getStatus())
@@ -259,21 +337,37 @@ public class BillingOccurrenceController {
                                     .collect(Collectors.toList()));
                 });
 
-        // Include configuration details if available
-        if (schedule.getBillingConfiguration() != null) {
+        // Include configuration details if available.
+        //
+        // Read straight off the configuration entity rather than through
+        // billingConfigurationService.getBillingConfiguration: that call builds the
+        // whole configuration - fixed price, recurring term, T&M rate cards,
+        // milestone schedules and, while pending, its change snapshot - several
+        // extra queries per occurrence, for the nine scalar display fields below.
+        // The listing fetches these associations with the schedules
+        // (findActiveByPeriodStatusInWithDisplayFields), so nothing is lazily
+        // loaded per row there.
+        BillingConfiguration configuration = schedule.getBillingConfiguration();
+        if (configuration != null) {
             try {
-                var configDto = billingConfigurationService.getBillingConfiguration(
-                        schedule.getBillingConfiguration().getBillingConfigurationId());
-                builder.projectName(configDto.getProjectName())
-                        .clientName(configDto.getClientName())
-                        .currencyCode(configDto.getCurrencyCode())
-                        .taxRegionName(configDto.getTaxRegionName())
-                        .taxRegionCode(configDto.getTaxRegionCode())
-                        // Client.countryName via BillingConfiguration.client
-                        .clientCountryName(configDto.getCountryName())
-                        .clientCountryCode(configDto.getCountryCode())
-                        .projectStartDate(configDto.getProjectStartDate())
-                        .projectEndDate(configDto.getProjectEndDate());
+                if (configuration.getProject() != null) {
+                    builder.projectName(configuration.getProject().getProjectName())
+                            .projectStartDate(configuration.getProject().getStartDate())
+                            .projectEndDate(configuration.getProject().getEndDate());
+                }
+                if (configuration.getClient() != null) {
+                    builder.clientName(configuration.getClient().getClientName())
+                            // Client.countryName via BillingConfiguration.client
+                            .clientCountryName(configuration.getClient().getCountryName())
+                            .clientCountryCode(configuration.getClient().getCountryCode());
+                }
+                if (configuration.getCurrency() != null) {
+                    builder.currencyCode(configuration.getCurrency().getCurrencyCode());
+                }
+                if (configuration.getTaxRegion() != null) {
+                    builder.taxRegionName(configuration.getTaxRegion().getTaxRegionName())
+                            .taxRegionCode(configuration.getTaxRegion().getTaxRegionCode());
+                }
             } catch (Exception e) {
                 // Ignore if configuration details cannot be retrieved
             }

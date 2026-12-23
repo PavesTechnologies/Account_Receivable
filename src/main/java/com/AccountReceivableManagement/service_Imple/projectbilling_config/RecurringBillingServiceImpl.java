@@ -785,6 +785,7 @@ public class RecurringBillingServiceImpl implements RecurringBillingService {
     }
 
     @Override
+    @Transactional(readOnly = true)
     public RecurringBillingResponseDto get(
             UUID recurringConfigurationId) {
 
@@ -798,6 +799,7 @@ public class RecurringBillingServiceImpl implements RecurringBillingService {
     }
 
     @Override
+    @Transactional(readOnly = true)
     public List<RecurringBillingResponseDto> getByBillingConfiguration(
             UUID billingConfigurationId) {
 
@@ -860,6 +862,14 @@ public class RecurringBillingServiceImpl implements RecurringBillingService {
                         recurring.getContractValue())
                 .contractValueSource(
                         recurring.getContractValueSource())
+                .billingFrequencyId(
+                        recurring.getBillingFrequency() != null
+                                ? recurring.getBillingFrequency().getBillingFrequencyId()
+                                : null)
+                .billingFrequencyName(
+                        recurring.getBillingFrequency() != null
+                                ? recurring.getBillingFrequency().getBillingFrequencyName()
+                                : null)
                 .recurringStartDate(
                         recurring.getRecurringStartDate())
                 .recurringEndDate(
@@ -1216,7 +1226,11 @@ public class RecurringBillingServiceImpl implements RecurringBillingService {
         return mapToResponse(saved);
     }
 
+    // Read-only transaction so the persistence context stays open while
+    // mapToResponse walks the lazy billingFrequency / renewalBillingFrequency
+    // associations — without it the mapping hits a detached proxy.
     @Override
+    @Transactional(readOnly = true)
     public List<RecurringBillingResponseDto> getRenewalHistory(
             UUID recurringConfigurationId) {
 

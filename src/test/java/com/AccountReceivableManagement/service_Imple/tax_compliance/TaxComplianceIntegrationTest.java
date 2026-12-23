@@ -192,7 +192,10 @@ public class TaxComplianceIntegrationTest {
         determination = new GstDeterminationService(config, properties);
         review = new InvoiceTaxReviewService(invoiceRepository, taxCalculationRepository, snapshotRepository,
                 expectedTdsRepository, determination, config, properties, audit, billingScheduleRepository,
-                billingSnapshotRepository, billingConfigurationRepository, exchangeRateRepository);
+                billingSnapshotRepository, billingConfigurationRepository,
+                new com.AccountReceivableManagement.service_Imple.currency.CurrencyConversionService(
+                        exchangeRateRepository,
+                        new com.AccountReceivableManagement.config.properties.ExchangeRateProperties()));
         payments = new PaymentService(paymentRepository, allocationRepository, reversalRepository, eventRepository,
                 documentRepository, receivableRepository, confirmationRepository, invoiceRepository, clients,
                 currencies, authorizer, new PaymentProperties(), new ImapProperties(),

@@ -226,7 +226,11 @@ class InvoiceFinancialCorrectionServiceImplTest {
                 taxRegionMasterRepository,
                 billingConfigurationRepository,
                 org.mockito.Mockito.mock(
-                        com.AccountReceivableManagement.service_Imple.projectbilling_config.BillingOccurrenceServiceImpl.class));
+                        com.AccountReceivableManagement.service_Imple.projectbilling_config.BillingOccurrenceServiceImpl.class),
+                // The workspace listing plays no part in correcting an invoice.
+                org.mockito.Mockito.mock(
+                        com.AccountReceivableManagement.repo.tax_calculation.TaxPipelineQueryRepository.class),
+                new com.AccountReceivableManagement.service_Imple.tax_calculation.TaxPipelineAssembler());
         // A GST configuration is taxed from the GST determination: an intra-state supply at the configured 9% + 9%.
         com.AccountReceivableManagement.service_Imple.tax_compliance.GstDeterminationService gstDetermination =
                 org.mockito.Mockito.mock(com.AccountReceivableManagement.service_Imple.tax_compliance.GstDeterminationService.class);

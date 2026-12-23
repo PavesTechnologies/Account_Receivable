@@ -74,6 +74,13 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
     private final com.AccountReceivableManagement.service_Imple.projectbilling_config.BillingOccurrenceServiceImpl
             billingOccurrenceService;
 
+    /** Reads the workspace's pipeline - both billing types - as flat rows. */
+    private final com.AccountReceivableManagement.repo.tax_calculation.TaxPipelineQueryRepository
+            taxPipelineQueryRepository;
+
+    /** Filters, orders, pages and summarises those rows. */
+    private final TaxPipelineAssembler taxPipelineAssembler;
+
 //    private final BillingConfigurationService billingConfigurationService;
 
     /**
@@ -1432,6 +1439,45 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
                 schedule,
                 configuration
         );
+    }
+
+    /**
+     * Billing snapshot statuses that belong in the Tax Calculation workspace: a
+     * snapshot still being assembled ({@code IN_PROGRESS}) has nothing to tax
+     * yet, and a cancelled one is out of the pipeline for good.
+     */
+    private static final java.util.Set<
+            com.AccountReceivableManagement.entity_enums.billing_data_acquisition.BillingSnapshotStatus>
+            TAX_PIPELINE_SNAPSHOT_STATUSES = java.util.EnumSet.of(
+            com.AccountReceivableManagement.entity_enums.billing_data_acquisition
+                    .BillingSnapshotStatus.READY_FOR_TAX,
+            com.AccountReceivableManagement.entity_enums.billing_data_acquisition
+                    .BillingSnapshotStatus.IN_TAX,
+            com.AccountReceivableManagement.entity_enums.billing_data_acquisition
+                    .BillingSnapshotStatus.TAX_COMPLETED,
+            com.AccountReceivableManagement.entity_enums.billing_data_acquisition
+                    .BillingSnapshotStatus.INVOICED);
+
+    @Override
+    @Transactional(readOnly = true)
+    public java.util.List<com.AccountReceivableManagement.dto.tax_calculation.TaxPipelineSnapshotDto>
+    getSnapshotTaxPipeline(UUID billingSnapshotId) {
+
+        return billingSnapshotRepository.findTaxPipeline(
+                TAX_PIPELINE_SNAPSHOT_STATUSES, billingSnapshotId);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public com.AccountReceivableManagement.dto.tax_calculation.TaxPipelinePageDto getTaxPipeline(
+            com.AccountReceivableManagement.dto.tax_calculation.TaxPipelineFilter filter, int page, int size) {
+
+        return taxPipelineAssembler.assemble(
+                taxPipelineQueryRepository.findPipelineRows(),
+                filter,
+                page,
+                size,
+                java.time.LocalDate.now());
     }
 
 }

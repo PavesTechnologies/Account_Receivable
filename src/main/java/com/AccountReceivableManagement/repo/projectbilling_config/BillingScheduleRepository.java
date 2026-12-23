@@ -85,6 +85,31 @@ public interface BillingScheduleRepository extends JpaRepository<BillingSchedule
 
     List<BillingSchedule> findByPeriodStatusAndIsActiveTrue(BillingPeriodStatus periodStatus);
 
+    /**
+     * Active occurrences in any of {@code periodStatuses}, with everything the
+     * occurrence listing displays already loaded.
+     *
+     * <p>The Tax Calculation workspace wants three period statuses at once. Asking
+     * for them one at a time is three round trips for the same rows; worse, the
+     * listing's display fields (project, client, currency, tax region) hang off
+     * the configuration, which is LAZY, so without these fetch joins every row
+     * costs further queries of its own.</p>
+     *
+     * <p>Every join here is to-one, so they do not multiply rows. Never add a
+     * to-many fetch join: duplicates would appear and Hibernate could no longer
+     * page the query in SQL.</p>
+     */
+    @Query("SELECT s FROM BillingSchedule s "
+            + "LEFT JOIN FETCH s.billingConfiguration c "
+            + "LEFT JOIN FETCH c.project "
+            + "LEFT JOIN FETCH c.client "
+            + "LEFT JOIN FETCH c.currency "
+            + "LEFT JOIN FETCH c.taxRegion "
+            + "LEFT JOIN FETCH s.recurringConfiguration "
+            + "WHERE s.isActive = true AND s.periodStatus IN :periodStatuses")
+    List<BillingSchedule> findActiveByPeriodStatusInWithDisplayFields(
+            @Param("periodStatuses") java.util.Collection<BillingPeriodStatus> periodStatuses);
+
     List<BillingSchedule> findByPeriodStatusAndTaxStatusAndIsActiveTrue(
             BillingPeriodStatus periodStatus,
             BillingPeriodStatus taxStatus);

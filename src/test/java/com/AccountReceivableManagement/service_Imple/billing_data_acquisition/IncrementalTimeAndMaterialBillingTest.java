@@ -3,6 +3,7 @@ package com.AccountReceivableManagement.service_Imple.billing_data_acquisition;
 import com.AccountReceivableManagement.builder.billing_data_acquisition.BillingSnapshotBuilder;
 import com.AccountReceivableManagement.dependency.billing_data_acquisition.ProjectMasterDataService;
 import com.AccountReceivableManagement.dto.billing_data_acquisition.AcquireDataResponseDto;
+import com.AccountReceivableManagement.dto.billing_data_acquisition.BilledSourceClaimDto;
 import com.AccountReceivableManagement.dto.billing_data_acquisition.BillingConfigurationResponseDto;
 import com.AccountReceivableManagement.dto.billing_data_acquisition.BillingPeriodAcquisitionDto;
 import com.AccountReceivableManagement.dto.billing_data_acquisition.BillingPeriodDiscoveryResponseDto;
@@ -126,6 +127,7 @@ class IncrementalTimeAndMaterialBillingTest {
     @Autowired private BillingSnapshotRepository snapshotRepository;
     @Autowired private BillingSnapshotItemRepository itemRepository;
     @Autowired private PlatformTransactionManager transactionManager;
+    @Autowired private jakarta.persistence.EntityManager entityManager;
 
     private TransactionTemplate tx;
 
@@ -157,7 +159,9 @@ class IncrementalTimeAndMaterialBillingTest {
         tx.executeWithoutResult(status -> {
             itemRepository.deleteAll();
             snapshotRepository.deleteAll();
+            entityManager.createQuery("DELETE FROM Invoice").executeUpdate();
         });
+        invoices.clear();
     }
 
     // ================================================================ harness
@@ -311,15 +315,41 @@ class IncrementalTimeAndMaterialBillingTest {
         return response.getData();
     }
 
-    /** What an issued invoice does to its snapshot: INVOICED, plus the invoice row. */
+    /**
+     * What an issued invoice does to its snapshot: INVOICED, plus the invoice row - persisted as well as
+     * handed to the mocked invoice repository, because the claim lookup joins the Invoice table itself.
+     */
     private void invoice(UUID snapshotId, String invoiceNumber) {
+        Invoice invoice = Invoice.builder().invoiceId(UUID.randomUUID()).invoiceNumber(invoiceNumber)
+                .billingSnapshotId(snapshotId).status(InvoiceStatus.APPROVED).build();
         tx.executeWithoutResult(status -> {
             BillingSnapshot snapshot = snapshotRepository.findById(snapshotId).orElseThrow();
             snapshot.setStatus(BillingSnapshotStatus.INVOICED);
             snapshotRepository.save(snapshot);
+
+            // merge, not persist: the id and version are assigned here, which makes the row detached.
+            entityManager.merge(Invoice.builder()
+                    .invoiceId(invoice.getInvoiceId())
+                    .version(0L)
+                    .invoiceNumber(invoiceNumber)
+                    .billingSnapshotId(snapshotId)
+                    .billingSnapshotNumber(snapshot.getSnapshotNumber())
+                    .taxCalculationId(UUID.randomUUID())
+                    .clientId(CLIENT_ID)
+                    .projectId(PROJECT_ID)
+                    .billingPeriodStart(snapshot.getBillingPeriodStart())
+                    .billingPeriodEnd(snapshot.getBillingPeriodEnd())
+                    .currencyCode("INR")
+                    .subtotal(snapshot.getSubtotal())
+                    .totalTaxAmount(BigDecimal.ZERO)
+                    .grandTotal(snapshot.getTotalAmount())
+                    .invoiceDate(TODAY)
+                    .generatedAt(LocalDateTime.of(2026, 11, 25, 10, 0))
+                    .createdAt(LocalDateTime.of(2026, 11, 25, 10, 0))
+                    .status(InvoiceStatus.APPROVED)
+                    .build());
         });
-        invoices.add(Invoice.builder().invoiceId(UUID.randomUUID()).invoiceNumber(invoiceNumber)
-                .billingSnapshotId(snapshotId).status(InvoiceStatus.APPROVED).build());
+        invoices.add(invoice);
     }
 
     private Map<String, BillingPeriodAcquisitionDto> periodsByStart() {
@@ -564,6 +594,78 @@ class IncrementalTimeAndMaterialBillingTest {
                 .contains("not invoiced - cancelling that snapshot releases them");
         assertThat(snapshotRepository.count()).isEqualTo(1);
         assertThat(allClaims()).containsExactly("TS-1");
+    }
+
+    /**
+     * The same refusal, read as data: every claimed day of the period comes back as a row shaped like the
+     * Labor Charges rows, with what billed it and how far that claim has gone - so the UI never has to
+     * parse the message.
+     */
+    @Test
+    void repeatedRequestWithoutNewRecords_returnsTheClaimedTimesheetsAsData() {
+        timesheet("TS-1", LocalDate.of(2026, 11, 4), "8");
+        timesheet("TS-2", LocalDate.of(2026, 11, 5), "4");
+        BillingSnapshotResponseDto batch = acquired(NOV_W1_START, NOV_W1_END);
+
+        BillingSnapshotResponseDto blocked = acquire(NOV_W1_START, NOV_W1_END, null).getData();
+
+        assertThat(blocked).isNotNull();
+        assertThat(blocked.getSnapshotId()).as("nothing was created").isNull();
+        assertThat(blocked.getAcquisitionStatus()).isEqualTo("NO_NEW_ITEMS");
+        assertThat(blocked.getBillingPeriodStart()).isEqualTo(NOV_W1_START);
+        assertThat(blocked.getBillingPeriodEnd()).isEqualTo(NOV_W1_END);
+        assertThat(blocked.getExcludedAlreadyBilledTimesheetCount()).isEqualTo(2);
+
+        assertThat(blocked.getClaimedTimesheets()).hasSize(2)
+                .allSatisfy(row -> {
+                    assertThat(row.isClaimed()).isTrue();
+                    // Held by a snapshot, not invoiced: the claim can still be released.
+                    assertThat(row.getClaimState()).isEqualTo(BilledSourceClaimDto.ClaimState.CLAIMED);
+                    assertThat(row.isReleasable()).isTrue();
+                    assertThat(row.getInvoiceNumber()).isNull();
+                    assertThat(row.getSnapshotId()).isEqualTo(batch.getSnapshotId());
+                    assertThat(row.getSnapshotNumber()).isEqualTo(batch.getSnapshotNumber());
+                    assertThat(row.getSnapshotStatus()).isEqualTo(BillingSnapshotStatus.READY_FOR_TAX);
+                    assertThat(row.isSameBillingConfiguration()).isTrue();
+                    // The rate and amount the claiming batch froze - the same columns a billable row shows.
+                    assertThat(row.getRate()).isNotNull();
+                    assertThat(row.getAmount()).isNotNull();
+                    assertThat(row.getCurrencyCode()).isEqualTo("INR");
+                });
+        assertThat(blocked.getClaimedTimesheets()).extracting(
+                        BillingSnapshotResponseDto.ClaimedTimesheetLineItemDto::getSourceReferenceId)
+                .containsExactlyInAnyOrder("TS-1", "TS-2");
+
+        assertThat(blocked.getClaimingSnapshots()).singleElement().satisfies(holder -> {
+            assertThat(holder.getSnapshotId()).isEqualTo(batch.getSnapshotId());
+            assertThat(holder.getTimesheetCount()).isEqualTo(2);
+            assertThat(holder.getHours()).isEqualByComparingTo("12");
+            assertThat(holder.getAmount()).isEqualByComparingTo(batch.getSubtotal());
+            assertThat(holder.getClaimState()).isEqualTo(BilledSourceClaimDto.ClaimState.CLAIMED);
+            assertThat(holder.isReleasable()).isTrue();
+        });
+    }
+
+    /** An invoiced claim is the other case the UI must tell apart: calculated and billed, not releasable. */
+    @Test
+    void claimedAndInvoicedTimesheets_comeBackAsInvoicedRows() {
+        timesheet("TS-1", LocalDate.of(2026, 11, 4), "8");
+        BillingSnapshotResponseDto batch = acquired(NOV_W1_START, NOV_W1_END);
+        invoice(batch.getSnapshotId(), "INV-NOV-W1");
+
+        BillingSnapshotResponseDto blocked = acquire(NOV_W1_START, NOV_W1_END, null).getData();
+
+        assertThat(blocked.getClaimedTimesheets()).singleElement().satisfies(row -> {
+            assertThat(row.getClaimState()).isEqualTo(BilledSourceClaimDto.ClaimState.INVOICED);
+            assertThat(row.isReleasable()).isFalse();
+            assertThat(row.getInvoiceNumber()).isEqualTo("INV-NOV-W1");
+            assertThat(row.getSnapshotStatus()).isEqualTo(BillingSnapshotStatus.INVOICED);
+        });
+        assertThat(blocked.getClaimingSnapshots()).singleElement().satisfies(holder -> {
+            assertThat(holder.getClaimState()).isEqualTo(BilledSourceClaimDto.ClaimState.INVOICED);
+            assertThat(holder.getInvoiceNumber()).isEqualTo("INV-NOV-W1");
+            assertThat(holder.isReleasable()).isFalse();
+        });
     }
 
     @Test

@@ -237,6 +237,69 @@ class FinancialIntegrityRegressionTest {
             assertThat(amountsById(configuration)).isEqualTo(before);
             assertThat(approvalStatus(configuration)).isEqualTo(ApprovalStatus.PENDING_APPROVAL);
         }
+
+        @Test
+        void startDatePulledEarlierBeforeAnyBilling_generatesTheEarlierPeriodsToo() {
+            LocalDate start = futureMonthStart();
+            BillingConfiguration configuration = recurring("120000.00", start, 4);
+            assertThat(active(configuration)).hasSize(4);
+
+            LocalDate earlierStart = start.minusMonths(2);
+            updateRecurring(configuration, recurring -> recurring.setRecurringStartDate(earlierStart));
+            reapprove(configuration);
+
+            List<BillingSchedule> occurrences = active(configuration);
+            assertThat(occurrences).hasSize(6);
+            assertThat(occurrences.get(0).getPeriodStartDate()).isEqualTo(earlierStart);
+            assertThat(sum(amountsById(configuration))).isEqualByComparingTo("120000.00");
+        }
+
+        @Test
+        void endDatePushedLater_generatesTheAddedPeriods() {
+            LocalDate start = futureMonthStart();
+            BillingConfiguration configuration = recurring("120000.00", start, 4);
+
+            LocalDate laterEnd = start.plusMonths(6).minusDays(1);
+            updateRecurring(configuration, recurring -> recurring.setRecurringEndDate(laterEnd));
+            reapprove(configuration);
+
+            List<BillingSchedule> occurrences = active(configuration);
+            assertThat(occurrences).hasSize(6);
+            assertThat(occurrences.get(occurrences.size() - 1).getPeriodEndDate()).isEqualTo(laterEnd);
+            assertThat(sum(amountsById(configuration))).isEqualByComparingTo("120000.00");
+        }
+
+        @Test
+        void startDateMovedLaterPastADueButUntaxedPeriod_replansInsteadOfFailing() {
+            LocalDate start = futureMonthStart();
+            BillingConfiguration configuration = recurring("120000.00", start, 4);
+            markTaxPending(active(configuration).get(0));
+
+            LocalDate laterStart = start.plusMonths(1);
+            updateRecurring(configuration, recurring -> recurring.setRecurringStartDate(laterStart));
+            reapprove(configuration);
+
+            List<BillingSchedule> occurrences = active(configuration);
+            assertThat(occurrences).hasSize(3);
+            assertThat(occurrences.get(0).getPeriodStartDate()).isEqualTo(laterStart);
+            assertThat(sum(amountsById(configuration))).isEqualByComparingTo("120000.00");
+        }
+
+        @Test
+        void startDatePulledEarlierAfterBilling_isRejected_withoutPartialChanges() {
+            LocalDate start = futureMonthStart();
+            BillingConfiguration configuration = recurring("120000.00", start, 4);
+            markInvoiced(active(configuration).get(0));
+            Map<UUID, BigDecimal> before = amountsById(configuration);
+
+            updateRecurring(configuration, recurring -> recurring.setRecurringStartDate(start.minusMonths(2)));
+            assertThatThrownBy(() -> reapprove(configuration))
+                    .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                    .hasMessageContaining("already been processed from");
+
+            assertThat(amountsById(configuration)).isEqualTo(before);
+            assertThat(approvalStatus(configuration)).isEqualTo(ApprovalStatus.PENDING_APPROVAL);
+        }
     }
 
     // ================================================================ G-02 / G-04 fixed price

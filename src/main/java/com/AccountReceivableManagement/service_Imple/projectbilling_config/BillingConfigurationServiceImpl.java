@@ -43,6 +43,7 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class BillingConfigurationServiceImpl implements BillingConfigurationService {
     private final BillingConfigurationRepository billingConfigurationRepository;
+    private final BillingConfigurationOverviewQueryRepository billingConfigurationOverviewQueryRepository;
     private final ClientRepository clientRepository;
     private final ProjectMasterReferenceRepository projectRepository;
     private final BillingTypeMasterRepository billingTypeRepository;
@@ -1303,6 +1304,16 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                     + projectStart + ").");
         }
 
+        // Validate effectiveFrom is not after project end.
+        // effectiveTo is optional, so without this check a configuration whose
+        // whole window sits past the end of the project is accepted whenever
+        // effectiveTo is omitted.
+        if (effectiveFrom != null && effectiveFrom.isAfter(projectEnd)) {
+            throw new ValidationException(
+                    "Effective From date cannot be after Project End Date ("
+                    + projectEnd + ").");
+        }
+
         // Validate effectiveTo is not after project end
         if (effectiveTo != null && effectiveTo.isAfter(projectEnd)) {
             throw new ValidationException(
@@ -1355,6 +1366,42 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                 .toList();
     }
 
+
+    // =========================================================
+    // BILLING CONFIGURATION OVERVIEW (PAGED)
+    // =========================================================
+
+    /**
+     * One page of the overview list.
+     *
+     * This exists because {@link #getAllBillingConfigurations()} returns every
+     * configuration as a full {@code BillingConfigurationResponseDto}, and each of
+     * those costs extra queries for its fixed price / recurring / rate card /
+     * milestone details plus, while pending, its change snapshot. The overview
+     * table shows none of that, so the page is read as a flat projection instead.
+     */
+    @Override
+    @Transactional(readOnly = true)
+    public com.AccountReceivableManagement.dto.centralizeddto.PagedResponse<BillingConfigurationSummaryDto>
+    getBillingConfigurationOverview(
+            BillingConfigurationOverviewFilter filter,
+            int page,
+            int size) {
+
+        org.springframework.data.domain.Page<BillingConfigurationSummaryDto> result =
+                billingConfigurationOverviewQueryRepository.findOverviewPage(
+                        filter,
+                        org.springframework.data.domain.PageRequest.of(page, size));
+
+        return com.AccountReceivableManagement.dto.centralizeddto.PagedResponse.of(
+                result, result.getContent());
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public BillingConfigurationOverviewStatsDto getBillingConfigurationOverviewStats() {
+        return billingConfigurationOverviewQueryRepository.getOverviewStats();
+    }
 
 
     // =========================================================
