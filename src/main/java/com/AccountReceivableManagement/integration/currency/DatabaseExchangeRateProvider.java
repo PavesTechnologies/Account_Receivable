@@ -9,13 +9,15 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDate;
+import java.util.List;
 import java.util.Optional;
 
 /**
  * {@link ExchangeRateProvider} backed by the Finance-maintained {@code currency_exchange_rate} table.
  *
  * <p>Opt-in only: the bean exists only when {@code ar.expense-fx.provider=database}. It looks up the
- * single rate for the exact pair and date - there is deliberately no fallback to an earlier date, no
+ * single APPROVED rate of the exact pair whose validity range ({@code effectiveFrom} to {@code effectiveTo}, both
+ * inclusive) contains the date - there is deliberately no fallback to an earlier range, no
  * interpolation and no external source; a missing rate is {@link Optional#empty()} and the conversion
  * fails closed. The table holds only what Finance loaded: nothing is seeded or defaulted here.
  */
@@ -38,8 +40,15 @@ public class DatabaseExchangeRateProvider implements ExchangeRateProvider {
             return Optional.empty();
         }
         try {
-            return repository.findBySourceCurrencyAndTargetCurrencyAndEffectiveDate(from, to, rateDate)
-                    .map(DatabaseExchangeRateProvider::toExchangeRate);
+            // Only an APPROVED rate is ever usable: a draft, pending, rejected or inactive row is invisible here.
+            List<ExchangeRateRecord> rows = repository.findCovering(
+                    from, to, com.AccountReceivableManagement.entity_enums.currency.ExchangeRateStatus.APPROVED, rateDate);
+            if (rows.size() > 1) {
+                // never pick one of two approved ranges that both claim the date: fail closed like a missing rate
+                log.error("[ExchangeRateAmbiguous] pair={}->{} date={} approvedRanges={}", from, to, rateDate, rows.size());
+                return Optional.empty();
+            }
+            return rows.stream().findFirst().map(DatabaseExchangeRateProvider::toExchangeRate);
         } catch (DataAccessException ex) {
             // Full detail stays in the server log; the caller only ever sees the generic public message.
             log.error("[ExchangeRateLookupFailed] pair={}->{} date={}", from, to, rateDate, ex);
@@ -54,7 +63,7 @@ public class DatabaseExchangeRateProvider implements ExchangeRateProvider {
             reference = reference.substring(0, MAX_REFERENCE_LENGTH);
         }
         return new ExchangeRate(record.getSourceCurrency(), record.getTargetCurrency(), record.getRate(),
-                record.getEffectiveDate(), reference);
+                record.getEffectiveFrom(), reference);
     }
 
     private static String normalise(String currency) {

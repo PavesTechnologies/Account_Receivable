@@ -23,7 +23,8 @@ import java.util.UUID;
         uniqueConstraints = @UniqueConstraint(name = "uk_invoice_tax_snapshot_invoice", columnNames = "invoice_id"),
         indexes = {
                 @Index(name = "idx_invoice_tax_snapshot_date", columnList = "document_date"),
-                @Index(name = "idx_invoice_tax_snapshot_client", columnList = "client_id")
+                @Index(name = "idx_invoice_tax_snapshot_client", columnList = "client_id"),
+                @Index(name = "idx_invoice_tax_snapshot_rate", columnList = "exchange_rate_id")
         }
 )
 @Getter
@@ -157,12 +158,41 @@ public class InvoiceTaxSnapshot {
 
     // ------------------------------------------------------------ INR values (GST is reported in INR)
 
-    /** Document currency -> INR rate used (1 for INR documents), from the exchange-rate master on the document date. */
+    /** Document currency -> INR rate used (1 for INR documents), from the approved exchange-rate master. */
     @Column(name = "exchange_rate", precision = 19, scale = 8)
     private BigDecimal exchangeRate;
 
+    /** Effective date of the rate record that was used (equals the document date under the EXACT_DATE policy). */
     @Column(name = "exchange_rate_date")
     private LocalDate exchangeRateDate;
+
+    /** The {@code currency_exchange_rate} row used (null for INR documents, which need no rate). */
+    @Column(name = "exchange_rate_id", length = 36)
+    private String exchangeRateId;
+
+    /** {@code revision} of that row when it was used, so a later correction of the row can be told apart. */
+    @Column(name = "exchange_rate_revision")
+    private Integer exchangeRateRevision;
+
+    @Column(name = "exchange_rate_source", length = 255)
+    private String exchangeRateSource;
+
+    /** MANUAL, AUTHORIZED_EXTERNAL_SOURCE, or IDENTITY for INR documents. */
+    @Column(name = "exchange_rate_source_type", length = 30)
+    private String exchangeRateSourceType;
+
+    @Column(name = "exchange_rate_source_reference", length = 500)
+    private String exchangeRateSourceReference;
+
+    /** EXACT_DATE or LATEST_ON_OR_BEFORE: the lookup policy in force when the rate was selected. */
+    @Column(name = "exchange_rate_policy", length = 30)
+    private String exchangeRatePolicy;
+
+    @Column(name = "reporting_currency", length = 10)
+    private String reportingCurrency;
+
+    @Column(name = "converted_at")
+    private LocalDateTime convertedAt;
 
     @Column(name = "taxable_amount_inr", precision = 19, scale = 2)
     private BigDecimal taxableAmountInr;

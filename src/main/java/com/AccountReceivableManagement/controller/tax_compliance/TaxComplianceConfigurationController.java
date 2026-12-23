@@ -49,6 +49,22 @@ public class TaxComplianceConfigurationController {
         return ok("TDS section resubmitted for approval.", service.updateTdsSection(id, request));
     }
 
+    /** Validates a TDS section master file (rows read from Excel / CSV by the browser); nothing is saved. */
+    @AnyFinanceRole
+    @PostMapping("/tds-sections/import/preview")
+    public ResponseEntity<ApiResponse<TaxComplianceDtos.TdsSectionImportResult>> previewTdsSectionImport(
+            @Valid @RequestBody TaxComplianceDtos.TdsSectionImportRequest request) {
+        return ok("TDS section file validated.", service.previewTdsSectionImport(request));
+    }
+
+    /** Imports the file: NEW rows are created PENDING_APPROVAL, duplicates skipped; any error row refuses the file. */
+    @AnyFinanceRole
+    @PostMapping("/tds-sections/import")
+    public ResponseEntity<ApiResponse<TaxComplianceDtos.TdsSectionImportResult>> importTdsSections(
+            @Valid @RequestBody TaxComplianceDtos.TdsSectionImportRequest request) {
+        return created("TDS sections imported and submitted for approval.", service.importTdsSections(request));
+    }
+
     @AnyFinanceRole
     @GetMapping("/tds-sections")
     public ResponseEntity<ApiResponse<List<TaxComplianceDtos.TdsSectionView>>> listTdsSections() {

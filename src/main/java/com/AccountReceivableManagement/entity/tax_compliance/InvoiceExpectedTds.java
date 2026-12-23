@@ -66,6 +66,31 @@ public class InvoiceExpectedTds {
     @Column(name = "explanation", length = 1000)
     private String explanation;
 
+    /*
+     * V34. base_amount / expected_amount are in the invoice currency (as shown with the invoice). For a foreign-currency
+     * invoice expected TDS is computed in INR on the frozen INR taxable value (thresholds and rates are INR rules) and
+     * translated with the snapshot's frozen rate; these keep the INR figures and the rate used. Null for INR invoices
+     * (both sides are equal) and for rows computed before V34.
+     */
+
+    @Column(name = "base_amount_inr", precision = 19, scale = 2)
+    private BigDecimal baseAmountInr;
+
+    @Column(name = "expected_amount_inr", precision = 19, scale = 2)
+    private BigDecimal expectedAmountInr;
+
+    @Column(name = "exchange_rate", precision = 19, scale = 8)
+    private BigDecimal exchangeRate;
+
+    @Column(name = "exchange_rate_id", length = 36)
+    private String exchangeRateId;
+
+    @Column(name = "exchange_rate_revision")
+    private Integer exchangeRateRevision;
+
+    @Column(name = "exchange_rate_date")
+    private java.time.LocalDate exchangeRateDate;
+
     @Column(name = "frozen", nullable = false)
     private Boolean frozen;
 

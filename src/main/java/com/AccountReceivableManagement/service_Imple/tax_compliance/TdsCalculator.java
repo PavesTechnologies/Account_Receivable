@@ -100,6 +100,17 @@ public final class TdsCalculator {
         return money(value == null ? BigDecimal.ZERO : value);
     }
 
+    /**
+     * A TDS-applicable customer invoiced in a foreign currency whose invoice has no approved exchange rate on its GST
+     * review (so no INR value): nothing is computed - foreign-currency amounts are never treated as rupees. With the
+     * invoice's rate, expected TDS is computed on the INR value (see InvoiceTaxReviewService).
+     */
+    public static Expected notComputedForCurrency(String invoiceCurrency, String reportingCurrency) {
+        return none("FOREIGN_CURRENCY_NOT_CONVERTED", "The invoice is in " + invoiceCurrency + ". TDS is computed on the "
+                + reportingCurrency + " value at the invoice's approved exchange rate, and the invoice has no approved "
+                + invoiceCurrency + "/" + reportingCurrency + " rate on its GST review yet; expected TDS is not computed.");
+    }
+
     private static Expected none(String source, String explanation) {
         return new Expected(false, null, null, money(BigDecimal.ZERO), BigDecimal.ZERO, money(BigDecimal.ZERO), source,
                 explanation);

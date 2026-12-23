@@ -71,7 +71,7 @@ public interface PaymentAllocationRepository extends JpaRepository<PaymentAlloca
      * ACTIVE customer TDS deductions of these receivables in the {@link #findPostedByReceivables} row shape:
      * [receivableId, deductedAmount, recordedAt, deductionDate, tdsDeductionId].
      */
-    @Query("SELECT t.receivableId, t.deductedAmount, t.recordedAt, t.deductionDate, t.tdsDeductionId "
+    @Query("SELECT t.receivableId, t.deductedAmount, COALESCE(t.acceptedAt, t.recordedAt), t.deductionDate, t.tdsDeductionId "
             + "FROM CustomerTdsDeduction t WHERE t.receivableId IN :receivableIds "
             + "AND t.status = com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.ACTIVE")
     List<Object[]> findActiveTdsByReceivables(@Param("receivableIds") java.util.Collection<UUID> receivableIds);

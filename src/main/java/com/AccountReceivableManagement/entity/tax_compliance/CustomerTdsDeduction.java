@@ -17,8 +17,10 @@ import java.util.UUID;
  * time, a TDS receivable to be proven by Form 16A / Form 26AS. Nothing is deleted: a reversed deduction keeps its row
  * (status REVERSED) and its audit history.
  * <p>
+ * A claim awaiting Finance acceptance (PENDING_ACCEPTANCE) or rejected (REJECTED) settles nothing.
+ * <p>
  * Duplicate protection: {@code uk_customer_tds_active} on {@code active_key} = {@code <invoice>:<payment>} while the
- * deduction is ACTIVE (one live TDS settlement per invoice per payment; cleared on reversal) and
+ * deduction is ACTIVE or PENDING_ACCEPTANCE (one live TDS settlement per invoice per payment; cleared on reversal) and
  * {@code uk_customer_tds_idempotency}. The service also caps the cumulative TDS base of an invoice at its TDS-able
  * value, so the same deduction cannot be recorded twice through different payments.
  */
@@ -163,7 +165,7 @@ public class CustomerTdsDeduction {
     @Column(name = "recorded_by_user_id")
     private Long recordedByUserId;
 
-    /** When the deduction started to settle the invoice (as-of reporting). */
+    /** When the deduction (or claim) was entered. It settles from {@link #settledFrom()}. */
     @Column(name = "recorded_at", nullable = false)
     private LocalDateTime recordedAt;
 
@@ -179,6 +181,86 @@ public class CustomerTdsDeduction {
 
     @Column(name = "reversal_reason", length = 1000)
     private String reversalReason;
+
+    /*
+     * Finance acceptance (maker-checker when ar.tax-compliance.tds-acceptance-required=true). When acceptance is not
+     * required the recording user's decision is the acceptance and these equal the recorded_* values. Rows recorded
+     * before acceptance existed have null accepted_at: every reader uses COALESCE(accepted_at, recorded_at) for ACTIVE /
+     * REVERSED rows (V33 backfills it).
+     */
+
+    /** When the deduction started to settle the invoice (as-of reporting); null while pending / when rejected. */
+    @Column(name = "accepted_at")
+    private LocalDateTime acceptedAt;
+
+    @Column(name = "accepted_by", length = 100)
+    private String acceptedBy;
+
+    @Column(name = "accepted_by_user_id")
+    private Long acceptedByUserId;
+
+    @Column(name = "acceptance_note", length = 1000)
+    private String acceptanceNote;
+
+    @Column(name = "rejected_at")
+    private LocalDateTime rejectedAt;
+
+    @Column(name = "rejected_by", length = 100)
+    private String rejectedBy;
+
+    @Column(name = "rejected_by_user_id")
+    private Long rejectedByUserId;
+
+    @Column(name = "rejection_reason", length = 1000)
+    private String rejectionReason;
+
+    /*
+     * INR side of the deduction (V34). TDS is deducted, deposited and certified in INR: deducted_amount_inr is the
+     * amount the customer deducted, exactly as entered, and is never recomputed. base_amount / deducted_amount /
+     * rate_variance_amount stay in the invoice currency (currency_code) - they settle the invoice, so outstanding,
+     * aging and the ledger keep a single currency and nothing is counted twice. For an INR invoice both sides are equal
+     * and the rate columns are null. For a foreign-currency invoice deducted_amount = deducted_amount_inr / exchange_rate
+     * (half-up to the currency's minor unit), with the rate frozen on the invoice's GST snapshot at approval.
+     * Statutory figures (TDS receivable summary, Form 131 / 16A certificates, Form 168 / 26AS matching) use inrAmount().
+     */
+
+    @Column(name = "deducted_amount_inr", precision = 19, scale = 2)
+    private BigDecimal deductedAmountInr;
+
+    @Column(name = "base_amount_inr", precision = 19, scale = 2)
+    private BigDecimal baseAmountInr;
+
+    @Column(name = "rate_variance_amount_inr", precision = 19, scale = 2)
+    private BigDecimal rateVarianceAmountInr;
+
+    /** INR per 1 unit of currency_code, copied from the invoice's frozen GST snapshot; null for an INR invoice. */
+    @Column(name = "exchange_rate", precision = 19, scale = 8)
+    private BigDecimal exchangeRate;
+
+    @Column(name = "exchange_rate_id", length = 36)
+    private String exchangeRateId;
+
+    @Column(name = "exchange_rate_revision")
+    private Integer exchangeRateRevision;
+
+    @Column(name = "exchange_rate_date")
+    private LocalDate exchangeRateDate;
+
+    /**
+     * The deduction in INR: deducted_amount_inr, or - for a row recorded before V34 without backfill - deducted_amount
+     * when the invoice is in INR (the only currency TDS could be recorded in before), else null.
+     */
+    public BigDecimal inrAmount() {
+        if (deductedAmountInr != null) {
+            return deductedAmountInr;
+        }
+        return currencyCode != null && currencyCode.equalsIgnoreCase("INR") ? deductedAmount : null;
+    }
+
+    /** When the deduction began settling the invoice: accepted_at, or recorded_at for rows that predate acceptance. */
+    public LocalDateTime settledFrom() {
+        return acceptedAt != null ? acceptedAt : recordedAt;
+    }
 
     @Version
     @Column(name = "version")

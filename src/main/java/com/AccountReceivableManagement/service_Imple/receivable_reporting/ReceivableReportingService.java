@@ -104,6 +104,7 @@ public class ReceivableReportingService {
                 f.fromDate(), f.toDate(), f.invoiceStatus(), f.search());
         Map<UUID, BigDecimal> allocated = repository.allocatedAsOf(end, f.customerId());
         Map<UUID, BigDecimal> tdsSettled = repository.tdsSettledAsOf(end, f.customerId());
+        Map<UUID, BigDecimal> tdsReconciled = repository.tdsReconciledAsOf(end, f.customerId());
         Map<UUID, BigDecimal> adjusted = repository.adjustmentReductionAsOf(end, f.customerId());
         Map<UUID, LocalDate> lastPaid = repository.lastPaymentDateAsOf(end, f.customerId());
         List<ReceivableReportingDtos.AgingInvoice> lines = new ArrayList<>(rows.size());
@@ -130,7 +131,10 @@ public class ReceivableReportingService {
                             : paid.add(tds).add(adjustment.max(BigDecimal.ZERO)).signum() > 0
                             ? PaymentDtos.InvoicePaymentStatus.PARTIALLY_PAID
                             : PaymentDtos.InvoicePaymentStatus.OPEN,
-                    lastPaid.get(r.receivableId()), tds, adjustment));
+                    lastPaid.get(r.receivableId()), tds, adjustment,
+                    // accepted TDS by evidence state; never part of the (aged) cash outstanding above
+                    tds.subtract(tdsReconciled.getOrDefault(r.receivableId(), BigDecimal.ZERO).min(tds)).max(BigDecimal.ZERO),
+                    tdsReconciled.getOrDefault(r.receivableId(), BigDecimal.ZERO).min(tds)));
         }
         return lines;
     }
@@ -256,6 +260,7 @@ public class ReceivableReportingService {
 
         Set<String> currencies = new java.util.TreeSet<>(unapplied.keySet());
         lines.forEach(l -> currencies.add(l.currency()));
+        Map<String, BigDecimal> tdsPendingAcceptance = repository.tdsPendingAcceptanceByCurrency(customerId);
         List<ReceivableReportingDtos.LedgerCurrencySummary> summaries = new ArrayList<>();
         for (String c : currencies) {
             List<ReceivableReportingDtos.AgingInvoice> ofCurrency = lines.stream().filter(l -> c.equals(l.currency())).toList();
@@ -270,7 +275,10 @@ public class ReceivableReportingService {
                     ofCurrency.stream().filter(l -> l.daysOverdue() > 0).count(),
                     lastByCurrency.get(c),
                     sum(ofCurrency, ReceivableReportingDtos.AgingInvoice::tdsSettledAmount),
-                    sum(ofCurrency, ReceivableReportingDtos.AgingInvoice::adjustmentAmount)));
+                    sum(ofCurrency, ReceivableReportingDtos.AgingInvoice::adjustmentAmount),
+                    sum(ofCurrency, ReceivableReportingDtos.AgingInvoice::tdsPendingVerificationAmount),
+                    sum(ofCurrency, ReceivableReportingDtos.AgingInvoice::tdsReconciledAmount),
+                    tdsPendingAcceptance.getOrDefault(c, BigDecimal.ZERO)));
         }
         ReceivableRow latest = repository.receivables(LocalDateTime.now(clock).plusDays(1), customerId, null, null,
                         null, null, null, null).stream()
@@ -327,13 +335,17 @@ public class ReceivableReportingService {
             }
         }
         for (com.AccountReceivableManagement.entity.tax_compliance.CustomerTdsDeduction t : repository.tdsOfClient(customerId)) {
+            if (t.getStatus() == com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.PENDING_ACCEPTANCE
+                    || t.getStatus() == com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.REJECTED) {
+                continue; // a claim Finance has not accepted (or rejected) never credited the customer
+            }
             String tdsId = "TDS-" + t.getTdsDeductionId();
             String reference = "TDS u/s " + t.getSectionCode() + " (TAN " + t.getCustomerTan() + ")";
-            raw.add(new Raw(t.getRecordedAt(), 1, tdsId, LedgerTransactionType.TDS_DEDUCTED, t.getInvoiceId(),
+            raw.add(new Raw(t.settledFrom(), 1, tdsId, LedgerTransactionType.TDS_DEDUCTED, t.getInvoiceId(),
                     t.getInvoiceNumber(), t.getPaymentId(), reference, "Customer TDS settled on invoice "
                     + t.getInvoiceNumber() + " (TDS receivable " + t.getFinancialYear() + " " + t.getQuarter() + ")",
                     BigDecimal.ZERO, t.getDeductedAmount(), upper(t.getCurrencyCode()), t.getStatus().name(),
-                    t.getRecordedBy(), null, null));
+                    t.getRecordedBy(), t.getAcceptedBy(), null));
             if (t.getReversedAt() != null) {
                 raw.add(new Raw(t.getReversedAt(), 2, "TDSREV-" + t.getTdsDeductionId(), LedgerTransactionType.TDS_REVERSED,
                         t.getInvoiceId(), t.getInvoiceNumber(), t.getPaymentId(), reference,

@@ -71,7 +71,20 @@ public final class TaxComplianceDtos {
             Boolean lowerDeductionAllowed,
             @Size(max = 2000) String deductionConditions,
             @NotNull LocalDate effectiveFrom,
-            LocalDate effectiveTo) {
+            LocalDate effectiveTo,
+            /** Income-tax Act, 1961 equivalent (e.g. 194J), reference only. */
+            @Size(max = 20) String oldSection) {
+
+        /** Without the old-section reference (callers written before it existed). */
+        public TdsSectionRequest(String sectionCode, String sectionName, String natureOfPayment, String description,
+                                 BigDecimal tdsRate, BigDecimal rateWithoutPan, Boolean panRequired,
+                                 BigDecimal thresholdAmount, TdsThresholdType thresholdType,
+                                 TdsCalculationBasis calculationBasis, Boolean lowerDeductionAllowed,
+                                 String deductionConditions, LocalDate effectiveFrom, LocalDate effectiveTo) {
+            this(sectionCode, sectionName, natureOfPayment, description, tdsRate, rateWithoutPan, panRequired,
+                    thresholdAmount, thresholdType, calculationBasis, lowerDeductionAllowed, deductionConditions,
+                    effectiveFrom, effectiveTo, null);
+        }
     }
 
     public record TdsSectionView(UUID tdsSectionId, String sectionCode, String sectionName, String natureOfPayment,
@@ -79,7 +92,28 @@ public final class TaxComplianceDtos {
                                  BigDecimal thresholdAmount, TdsThresholdType thresholdType,
                                  TdsCalculationBasis calculationBasis, boolean lowerDeductionAllowed,
                                  String deductionConditions, LocalDate effectiveFrom, LocalDate effectiveTo,
-                                 ApprovalView approval, List<AuditEventView> history) {
+                                 ApprovalView approval, List<AuditEventView> history, String oldSection) {
+    }
+
+    /** One spreadsheet row of a TDS section import; rowNumber is the sheet's row number, for messages. */
+    public record TdsSectionImportRow(Integer rowNumber, TdsSectionRequest section) {
+    }
+
+    /** A TDS section master import read from an Excel / CSV file by the browser (one row per section version). */
+    public record TdsSectionImportRequest(
+            @Size(max = 255) String fileName,
+            @NotNull @Size(min = 1, max = 500) List<TdsSectionImportRow> rows) {
+    }
+
+    /** NEW: will be / was created PENDING_APPROVAL. DUPLICATE: identical to an existing version, skipped. ERROR: refused. */
+    public enum TdsSectionImportOutcome { NEW, DUPLICATE, ERROR }
+
+    public record TdsSectionImportRowResult(int rowNumber, String sectionCode, TdsSectionImportOutcome outcome,
+                                            List<String> messages, UUID tdsSectionId) {
+    }
+
+    public record TdsSectionImportResult(String fileName, boolean imported, int totalRows, int newRows,
+                                         int duplicateRows, int errorRows, List<TdsSectionImportRowResult> rows) {
     }
 
     // ================================================================ Level 1B - GST
@@ -194,7 +228,29 @@ public final class TaxComplianceDtos {
 
     /** Tax preview for a customer: nothing is saved. {@code taxableAmount} is the billing amount before GST. */
     public record TaxPreviewRequest(@NotNull UUID clientId, @NotNull @DecimalMin("0.00") BigDecimal taxableAmount,
-                                    LocalDate documentDate, @Size(max = 10) String sacCode) {
+                                    LocalDate documentDate, @Size(max = 10) String sacCode,
+                                    @Size(max = 3) String currencyCode) {
+
+        /** INR preview (the amount is in the reporting currency). */
+        public TaxPreviewRequest(UUID clientId, BigDecimal taxableAmount, LocalDate documentDate, String sacCode) {
+            this(clientId, taxableAmount, documentDate, sacCode, null);
+        }
+    }
+
+    /**
+     * The currency conversion behind a GST document: the approved rate used (record, revision, source, effective date,
+     * lookup policy), the foreign-currency amounts exactly as invoiced, and the amounts in the reporting currency (INR)
+     * - taxable value converted once, GST calculated on that INR value. For a frozen document this is the snapshot
+     * taken at approval; later rate changes never alter it. {@code convertedAt} is null in a preview.
+     */
+    public record CurrencyConversionView(String baseCurrency, String targetCurrency, BigDecimal exchangeRate,
+                                         LocalDate rateEffectiveDate, String rateSource, String rateSourceType,
+                                         String sourceReference, String rateRecordId, Integer rateRevision,
+                                         String lookupPolicy, LocalDateTime convertedAt,
+                                         BigDecimal originalTaxableAmount, BigDecimal originalGstAmount,
+                                         BigDecimal originalGrandTotal, BigDecimal taxableAmountInr,
+                                         BigDecimal cgstAmountInr, BigDecimal sgstAmountInr, BigDecimal igstAmountInr,
+                                         BigDecimal cessAmountInr, BigDecimal totalGstInr, BigDecimal grandTotalInr) {
     }
 
     public record GstBreakdown(GstTreatment treatment, GstSupplyCategory supplyCategory, String supplierGstin,
@@ -207,19 +263,61 @@ public final class TaxComplianceDtos {
     }
 
     /** Informational: never reduces any invoice total or balance. */
+    /**
+     * {@code baseAmount}, {@code expectedAmount} and {@code netReceivableIfDeducted} are in the invoice currency
+     * ({@code currencyCode}). For a foreign-currency invoice expected TDS is computed in INR on the frozen INR taxable
+     * value ({@code baseAmountInr}, {@code expectedAmountInr}) and translated with the invoice's frozen rate
+     * ({@code exchangeRate}, INR per unit; {@code exchangeRateId} / {@code exchangeRateRevision} /
+     * {@code exchangeRateEffectiveDate}); for an INR invoice the INR fields equal the invoice-currency ones and the
+     * rate fields are null. {@code expectedNetBankPayment} = invoice total - expected TDS, in the invoice currency.
+     */
     public record ExpectedTdsView(boolean tdsApplicable, String sectionCode, String calculationBasis,
                                   BigDecimal baseAmount, BigDecimal appliedRate, BigDecimal expectedAmount,
-                                  String rateSource, String explanation, BigDecimal netReceivableIfDeducted) {
+                                  String rateSource, String explanation, BigDecimal netReceivableIfDeducted,
+                                  // additive: foreign-currency TDS
+                                  String currencyCode, String reportingCurrency, BigDecimal baseAmountInr,
+                                  BigDecimal expectedAmountInr, BigDecimal exchangeRate, String exchangeRateId,
+                                  Integer exchangeRateRevision, LocalDate exchangeRateEffectiveDate,
+                                  BigDecimal expectedNetBankPayment) {
+
+        /** Without the currency fields (the contract before foreign-currency TDS). */
+        public ExpectedTdsView(boolean tdsApplicable, String sectionCode, String calculationBasis,
+                               BigDecimal baseAmount, BigDecimal appliedRate, BigDecimal expectedAmount,
+                               String rateSource, String explanation, BigDecimal netReceivableIfDeducted) {
+            this(tdsApplicable, sectionCode, calculationBasis, baseAmount, appliedRate, expectedAmount, rateSource,
+                    explanation, netReceivableIfDeducted, null, null, null, null, null, null, null, null,
+                    netReceivableIfDeducted);
+        }
     }
 
-    public record TaxPreview(UUID clientId, LocalDate documentDate, GstBreakdown gst, ExpectedTdsView expectedTds) {
+    public record TaxPreview(UUID clientId, LocalDate documentDate, GstBreakdown gst, ExpectedTdsView expectedTds,
+                             CurrencyConversionView conversion) {
     }
 
+    /**
+     * {@code consistent} is false whenever the invoice cannot be approved yet; the reasons are split so a client can say
+     * which: {@code taxIssues} (the invoice's GST differs from the determination - recalculate the tax) and
+     * {@code prerequisiteIssues} (something the tax does not depend on is missing, e.g. no approved exchange rate for
+     * the invoice date - the tax itself is fine). {@code taxMatchesDetermination} is null only for a review stored
+     * before this split was recorded. {@code validationMessages} keeps every reason, as before.
+     */
     public record InvoiceTaxReview(UUID invoiceId, String invoiceNumber, GstDocumentType documentType,
                                    LocalDate documentDate, String currencyCode, GstBreakdown gst,
                                    ExpectedTdsView expectedTds, boolean consistent, List<String> validationMessages,
                                    boolean frozen, LocalDateTime frozenAt, String frozenBy, UUID taxCalculationId,
-                                   UUID taxConfigurationId) {
+                                   UUID taxConfigurationId, CurrencyConversionView conversion,
+                                   Boolean taxMatchesDetermination, List<String> taxIssues,
+                                   List<String> prerequisiteIssues) {
+
+        public InvoiceTaxReview(UUID invoiceId, String invoiceNumber, GstDocumentType documentType,
+                                LocalDate documentDate, String currencyCode, GstBreakdown gst,
+                                ExpectedTdsView expectedTds, boolean consistent, List<String> validationMessages,
+                                boolean frozen, LocalDateTime frozenAt, String frozenBy, UUID taxCalculationId,
+                                UUID taxConfigurationId, CurrencyConversionView conversion) {
+            this(invoiceId, invoiceNumber, documentType, documentDate, currencyCode, gst, expectedTds, consistent,
+                    validationMessages, frozen, frozenAt, frozenBy, taxCalculationId, taxConfigurationId, conversion,
+                    consistent ? Boolean.TRUE : null, List.of(), List.of());
+        }
     }
 
     // ================================================================ Level 5 - TDS settlement
@@ -229,15 +327,37 @@ public final class TaxComplianceDtos {
      * approved tax profile. {@code baseAmount} defaults to the invoice's TDS base under the section's calculation
      * basis (taxable value or invoice total).
      */
+    /*
+     * Amounts: TDS is deducted in INR. For an INR invoice give tdsAmount (or tdsAmountInr; when both are given they
+     * must be equal). For a foreign-currency invoice tdsAmountInr - the INR amount the customer deducted - is required;
+     * AR derives the invoice-currency amount with the invoice's frozen exchange rate. A tdsAmount sent with it must equal
+     * that derived amount (a client that shows the conversion may echo it); tdsAmount alone is refused on a
+     * foreign-currency invoice, since it cannot be told apart from an amount in the invoice currency. baseAmount is
+     * always in the invoice currency.
+     */
     public record TdsLine(
-            @NotNull @DecimalMin("0.01") BigDecimal tdsAmount,
+            @DecimalMin("0.01") BigDecimal tdsAmount,
             @DecimalMin("0.01") BigDecimal baseAmount,
             @Size(max = 20) String sectionCode,
             @Size(max = 10) String customerTan,
             LocalDate deductionDate,
             @Size(max = 50) String certificateNumber,
             @Size(max = 500) String supportingDocumentReference,
-            @Size(max = 1000) String remarks) {
+            @Size(max = 1000) String remarks,
+            // additive: the INR amount actually deducted
+            @DecimalMin("0.01") BigDecimal tdsAmountInr) {
+
+        @com.fasterxml.jackson.annotation.JsonCreator
+        public TdsLine {
+        }
+
+        /** Without the INR amount (the contract before foreign-currency TDS): tdsAmount as entered. */
+        public TdsLine(BigDecimal tdsAmount, BigDecimal baseAmount, String sectionCode, String customerTan,
+                       LocalDate deductionDate, String certificateNumber, String supportingDocumentReference,
+                       String remarks) {
+            this(tdsAmount, baseAmount, sectionCode, customerTan, deductionDate, certificateNumber,
+                    supportingDocumentReference, remarks, null);
+        }
     }
 
     /** TDS settlement without (or after) the bank receipt: {@code paymentId} optional, must be POSTED when given. */
@@ -258,7 +378,98 @@ public final class TaxComplianceDtos {
                                    TdsReconciliationStatus reconciliationStatus, boolean evidencePending,
                                    String reconciliationNote, String remarks, String recordedBy,
                                    LocalDateTime recordedAt, String reversedBy, LocalDateTime reversedAt,
-                                   String reversalReason) {
+                                   String reversalReason,
+                                   // additive: Finance acceptance and the business verification stage
+                                   com.AccountReceivableManagement.entity_enums.tax_compliance.TdsVerificationStage verificationStage,
+                                   boolean settlesInvoice, String acceptedBy, LocalDateTime acceptedAt,
+                                   String acceptanceNote, String rejectedBy, LocalDateTime rejectedAt,
+                                   String rejectionReason,
+                                   // additive: INR side (deductedAmount / baseAmount / rateVarianceAmount are in
+                                   // currencyCode, the invoice currency). Rate fields are null for an INR invoice.
+                                   String reportingCurrency, BigDecimal deductedAmountInr, BigDecimal baseAmountInr,
+                                   BigDecimal rateVarianceAmountInr, BigDecimal exchangeRate, String exchangeRateId,
+                                   Integer exchangeRateRevision, LocalDate exchangeRateEffectiveDate,
+                                   // additive: the two independent verification statuses (derived, never stored)
+                                   com.AccountReceivableManagement.entity_enums.tax_compliance.TdsEvidenceStatus evidenceStatus,
+                                   com.AccountReceivableManagement.entity_enums.tax_compliance.TdsTaxCreditStatus taxCreditStatus) {
+
+        /** Without the evidence / tax-credit statuses (the contract before Tax Credit Import verification). */
+        public TdsDeductionView(UUID tdsDeductionId, UUID invoiceId, String invoiceNumber, UUID clientId,
+                                String clientName, UUID paymentId, UUID paymentAllocationId, String currencyCode,
+                                String sectionCode, BigDecimal tdsRate, BigDecimal expectedRate,
+                                BigDecimal baseAmount, BigDecimal deductedAmount, BigDecimal rateVarianceAmount,
+                                LocalDate deductionDate, String customerTan, String financialYear, String quarter,
+                                UUID certificateId, String certificateNumber, UUID supportingDocumentId,
+                                String supportingDocumentReference, TdsDeductionStatus status,
+                                TdsReconciliationStatus reconciliationStatus, boolean evidencePending,
+                                String reconciliationNote, String remarks, String recordedBy,
+                                LocalDateTime recordedAt, String reversedBy, LocalDateTime reversedAt,
+                                String reversalReason,
+                                com.AccountReceivableManagement.entity_enums.tax_compliance.TdsVerificationStage verificationStage,
+                                boolean settlesInvoice, String acceptedBy, LocalDateTime acceptedAt,
+                                String acceptanceNote, String rejectedBy, LocalDateTime rejectedAt,
+                                String rejectionReason, String reportingCurrency, BigDecimal deductedAmountInr,
+                                BigDecimal baseAmountInr, BigDecimal rateVarianceAmountInr, BigDecimal exchangeRate,
+                                String exchangeRateId, Integer exchangeRateRevision, LocalDate exchangeRateEffectiveDate) {
+            this(tdsDeductionId, invoiceId, invoiceNumber, clientId, clientName, paymentId, paymentAllocationId,
+                    currencyCode, sectionCode, tdsRate, expectedRate, baseAmount, deductedAmount, rateVarianceAmount,
+                    deductionDate, customerTan, financialYear, quarter, certificateId, certificateNumber,
+                    supportingDocumentId, supportingDocumentReference, status, reconciliationStatus, evidencePending,
+                    reconciliationNote, remarks, recordedBy, recordedAt, reversedBy, reversedAt, reversalReason,
+                    verificationStage, settlesInvoice, acceptedBy, acceptedAt, acceptanceNote, rejectedBy, rejectedAt,
+                    rejectionReason, reportingCurrency, deductedAmountInr, baseAmountInr, rateVarianceAmountInr,
+                    exchangeRate, exchangeRateId, exchangeRateRevision, exchangeRateEffectiveDate, null, null);
+        }
+
+        /** Without the INR side (the contract before foreign-currency TDS). */
+        public TdsDeductionView(UUID tdsDeductionId, UUID invoiceId, String invoiceNumber, UUID clientId,
+                                String clientName, UUID paymentId, UUID paymentAllocationId, String currencyCode,
+                                String sectionCode, BigDecimal tdsRate, BigDecimal expectedRate,
+                                BigDecimal baseAmount, BigDecimal deductedAmount, BigDecimal rateVarianceAmount,
+                                LocalDate deductionDate, String customerTan, String financialYear, String quarter,
+                                UUID certificateId, String certificateNumber, UUID supportingDocumentId,
+                                String supportingDocumentReference, TdsDeductionStatus status,
+                                TdsReconciliationStatus reconciliationStatus, boolean evidencePending,
+                                String reconciliationNote, String remarks, String recordedBy,
+                                LocalDateTime recordedAt, String reversedBy, LocalDateTime reversedAt,
+                                String reversalReason,
+                                com.AccountReceivableManagement.entity_enums.tax_compliance.TdsVerificationStage verificationStage,
+                                boolean settlesInvoice, String acceptedBy, LocalDateTime acceptedAt,
+                                String acceptanceNote, String rejectedBy, LocalDateTime rejectedAt,
+                                String rejectionReason) {
+            this(tdsDeductionId, invoiceId, invoiceNumber, clientId, clientName, paymentId, paymentAllocationId,
+                    currencyCode, sectionCode, tdsRate, expectedRate, baseAmount, deductedAmount, rateVarianceAmount,
+                    deductionDate, customerTan, financialYear, quarter, certificateId, certificateNumber,
+                    supportingDocumentId, supportingDocumentReference, status, reconciliationStatus, evidencePending,
+                    reconciliationNote, remarks, recordedBy, recordedAt, reversedBy, reversedAt, reversalReason,
+                    verificationStage, settlesInvoice, acceptedBy, acceptedAt, acceptanceNote, rejectedBy, rejectedAt,
+                    rejectionReason, null, null, null, null, null, null, null, null);
+        }
+    }
+
+    /** Finance decision on a customer TDS claim; the note is optional on acceptance, required on rejection. */
+    public record TdsAcceptanceRequest(@Size(max = 1000) String note) {
+    }
+
+    /**
+     * A TDS follow-up (a customer_follow_up of a TDS category) - never a payment reminder. TDS_ACCEPTANCE_REVIEW is an
+     * internal Finance task: scheduledDate is its review deadline (SLA) and escalatedAt is set once it was escalated.
+     */
+    public record TdsFollowUpView(UUID followUpId, com.AccountReceivableManagement.entity_enums.collections.FollowUpCategory category,
+                                  UUID tdsDeductionId, UUID clientId, String clientName, UUID invoiceId,
+                                  String invoiceNumber, LocalDate scheduledDate, String subject, String notes,
+                                  com.AccountReceivableManagement.entity_enums.collections.FollowUpStatus status,
+                                  String outcome, LocalDateTime createdAt, LocalDateTime completedAt,
+                                  // additive
+                                  Long assignedToUserId, String assignedToName, LocalDateTime escalatedAt) {
+    }
+
+    /** Result of bringing TDS follow-ups in line with the deductions' state (and escalating overdue reviews). */
+    public record TdsFollowUpSyncResult(int deductionsChecked, int created, int closed, int open, int escalated) {
+
+        public TdsFollowUpSyncResult(int deductionsChecked, int created, int closed, int open) {
+            this(deductionsChecked, created, closed, open, 0);
+        }
     }
 
     /** Settlement of one invoice: invoice total = bank/cash + TDS + outstanding (other adjustments: none exist in AR). */
@@ -266,7 +477,23 @@ public final class TaxComplianceDtos {
                                     BigDecimal invoiceTotal, BigDecimal bankReceived, BigDecimal tdsSettled,
                                     BigDecimal otherAdjustments, BigDecimal totalSettled, BigDecimal outstanding,
                                     String settlementStatus, ExpectedTdsView expectedTds,
-                                    List<TdsDeductionView> tdsDeductions) {
+                                    List<TdsDeductionView> tdsDeductions,
+                                    // additive TDS split. tdsSettled = accepted (ACTIVE) TDS = tdsPendingVerification
+                                    // + tdsReconciled; tdsPendingAcceptance is claimed but NOT settled (still owed);
+                                    // expectedNetBankPayment = invoice total - expected TDS (informational only).
+                                    BigDecimal tdsPendingAcceptance, BigDecimal tdsPendingVerification,
+                                    BigDecimal tdsReconciled, BigDecimal expectedNetBankPayment) {
+
+        /** Without the TDS split (the contract before Finance acceptance). */
+        public InvoiceSettlement(UUID invoiceId, String invoiceNumber, UUID clientId, String currencyCode,
+                                 BigDecimal invoiceTotal, BigDecimal bankReceived, BigDecimal tdsSettled,
+                                 BigDecimal otherAdjustments, BigDecimal totalSettled, BigDecimal outstanding,
+                                 String settlementStatus, ExpectedTdsView expectedTds,
+                                 List<TdsDeductionView> tdsDeductions) {
+            this(invoiceId, invoiceNumber, clientId, currencyCode, invoiceTotal, bankReceived, tdsSettled,
+                    otherAdjustments, totalSettled, outstanding, settlementStatus, expectedTds, tdsDeductions,
+                    BigDecimal.ZERO, tdsSettled, BigDecimal.ZERO, null);
+        }
     }
 
     public record TdsReceivableSummary(String financialYear, String quarter, String sectionCode, String customerTan,
@@ -304,13 +531,18 @@ public final class TaxComplianceDtos {
                                     String sectionCode, LocalDate transactionDate, String financialYear,
                                     String quarter, BigDecimal amountPaid, BigDecimal tdsAmount, String bookingStatus,
                                     Form26asEntryStatus status, UUID clientId, BigDecimal arTdsAmount,
-                                    BigDecimal differenceAmount, String message) {
+                                    BigDecimal differenceAmount, String message,
+                                    // additive: tax-credit verification of the line
+                                    String deducteePan, Boolean panVerified, boolean finalBooking) {
     }
 
     public record Form26asImportView(UUID importId, String sourceType, String financialYear, String fileName,
                                      Form26asImportStatus status, int totalLines, int invalidLines,
                                      Integer matchedLines, String importedBy, LocalDateTime createdAt,
-                                     String confirmedBy, LocalDateTime confirmedAt, List<Form26asEntryView> entries) {
+                                     String confirmedBy, LocalDateTime confirmedAt, List<Form26asEntryView> entries,
+                                     // additive: lines whose amount agrees but whose tax credit is not verified, and
+                                     // whether ar.tax-compliance.deductee-pan is CONFIGURED / NOT_CONFIGURED / INVALID
+                                     int pendingLines, String deducteePanStatus) {
     }
 
     // ================================================================ Level 8 - GST reporting
@@ -324,7 +556,8 @@ public final class TaxComplianceDtos {
                                 String lutReferenceNumber, UUID originalInvoiceId, BigDecimal exchangeRate,
                                 BigDecimal taxableAmountInr, BigDecimal cgstAmountInr, BigDecimal sgstAmountInr,
                                 BigDecimal igstAmountInr, BigDecimal cessAmountInr, BigDecimal totalGstInr,
-                                BigDecimal grandTotalInr) {
+                                BigDecimal grandTotalInr, LocalDate exchangeRateEffectiveDate, String exchangeRateSource,
+                                String exchangeRateId) {
         /* Amounts are in the document currency; the *Inr values (GST is reported in INR) feed every total. */
     }
 

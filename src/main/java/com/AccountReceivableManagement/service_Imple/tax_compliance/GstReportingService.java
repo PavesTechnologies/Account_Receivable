@@ -327,7 +327,8 @@ public class GstReportingService {
                 s.getOriginalInvoiceId(), s.getExchangeRate(), inrOr(s.getTaxableAmountInr(), s, s.getTaxableAmount()),
                 inrOr(s.getCgstAmountInr(), s, s.getCgstAmount()), inrOr(s.getSgstAmountInr(), s, s.getSgstAmount()),
                 inrOr(s.getIgstAmountInr(), s, s.getIgstAmount()), inrOr(s.getCessAmountInr(), s, s.getCessAmount()),
-                inrOr(s.getTotalGstInr(), s, s.getTotalGst()), inrOr(s.getGrandTotalInr(), s, s.getGrandTotal()));
+                inrOr(s.getTotalGstInr(), s, s.getTotalGst()), inrOr(s.getGrandTotalInr(), s, s.getGrandTotal()),
+                s.getExchangeRateDate(), s.getExchangeRateSource(), s.getExchangeRateId());
     }
 
     /** INR value; for an INR document recorded before INR columns existed, its own amount. */

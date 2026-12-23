@@ -79,4 +79,8 @@ public class Form26asEntry {
 
     @Column(name = "message", length = 1000)
     private String message;
+
+    /** Deductee PAN on the line (the optional 8th CSV column); null for the 7-column format. */
+    @Column(name = "deductee_pan", length = 10)
+    private String deducteePan;
 }

@@ -32,6 +32,7 @@ public class TdsController {
 
     private final TdsSettlementService settlement;
     private final TdsReconciliationService reconciliation;
+    private final com.AccountReceivableManagement.service_Imple.collections.TdsFollowUpService followUps;
 
     @AnyFinanceRole
     @PostMapping("/deductions")
@@ -68,6 +69,43 @@ public class TdsController {
     public ResponseEntity<ApiResponse<TaxComplianceDtos.TdsDeductionView>> reverse(
             @PathVariable UUID id, @Valid @RequestBody TaxComplianceDtos.ReasonRequest request) {
         return ok("Customer TDS reversed.", settlement.reverse(id, request.reason()));
+    }
+
+    /** Finance accepts a customer TDS claim (PENDING_ACCEPTANCE): it then settles the invoice. Maker-checker. */
+    @AnyFinanceRole
+    @PostMapping("/deductions/{id}/acceptance")
+    public ResponseEntity<ApiResponse<TaxComplianceDtos.TdsDeductionView>> accept(
+            @PathVariable UUID id, @Valid @RequestBody(required = false) TaxComplianceDtos.TdsAcceptanceRequest request) {
+        return ok("Customer TDS claim accepted.", settlement.accept(id, request == null ? null : request.note()));
+    }
+
+    /** Finance rejects a customer TDS claim: it never settles the invoice. Maker-checker. */
+    @AnyFinanceRole
+    @PostMapping("/deductions/{id}/rejection")
+    public ResponseEntity<ApiResponse<TaxComplianceDtos.TdsDeductionView>> reject(
+            @PathVariable UUID id, @Valid @RequestBody TaxComplianceDtos.ReasonRequest request) {
+        return ok("Customer TDS claim rejected.", settlement.reject(id, request.reason()));
+    }
+
+    @AnyFinanceRole
+    @GetMapping("/deductions/{id}/follow-ups")
+    public ResponseEntity<ApiResponse<List<TaxComplianceDtos.TdsFollowUpView>>> deductionFollowUps(@PathVariable UUID id) {
+        return ok("TDS follow-ups retrieved.", followUps.ofDeduction(id));
+    }
+
+    /** TDS verification follow-ups (certificate / tax credit / discrepancy) - separate from payment reminders. */
+    @AnyFinanceRole
+    @GetMapping("/follow-ups")
+    public ResponseEntity<ApiResponse<List<TaxComplianceDtos.TdsFollowUpView>>> followUps(
+            @RequestParam(required = false) UUID clientId, @RequestParam(defaultValue = "false") boolean includeClosed) {
+        return ok("TDS follow-ups retrieved.", followUps.list(clientId, includeClosed));
+    }
+
+    /** Raises missing and closes resolved TDS follow-ups for every deduction (idempotent). */
+    @AnyFinanceRole
+    @PostMapping("/follow-ups/sync")
+    public ResponseEntity<ApiResponse<TaxComplianceDtos.TdsFollowUpSyncResult>> syncFollowUps() {
+        return ok("TDS follow-ups synchronised.", followUps.syncAll());
     }
 
     @AnyFinanceRole
@@ -117,7 +155,7 @@ public class TdsController {
     @PostMapping(value = "/certificates/{id}/documents", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<ApiResponse<TaxComplianceDtos.TdsCertificateView>> uploadCertificate(
             @PathVariable UUID id, @RequestPart("file") MultipartFile file) {
-        return ok("Form 16A document added.", reconciliation.uploadCertificateDocument(id, file));
+        return ok("TDS certificate (Form 131 / 16A) document added.", reconciliation.uploadCertificateDocument(id, file));
     }
 
     @AnyFinanceRole

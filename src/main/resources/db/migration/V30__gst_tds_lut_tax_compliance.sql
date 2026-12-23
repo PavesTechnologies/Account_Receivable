@@ -1,5 +1,5 @@
 -- =====================================================================
--- V28 - GST, TDS and LUT compliance in Accounts Receivable
+-- V30 - GST, TDS and LUT compliance in Accounts Receivable
 -- =====================================================================
 -- DEPENDS ON: V21 (payment tracking) and the receivable / invoice tables.
 --
@@ -28,7 +28,7 @@
 --   uk_gst_return_period         one GSTR-1 per registration and period
 --   uk_lut_reference / uk_sac_code
 --
--- Run:  mysql --database=<ar_db> < V28__gst_tds_lut_tax_compliance.sql
+-- Run:  mysql --database=<ar_db> < V30__gst_tds_lut_tax_compliance.sql
 -- =====================================================================
 
 -- ------------------------------------------------------------ Level 1 - configuration

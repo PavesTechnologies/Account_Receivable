@@ -74,15 +74,12 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
     private final com.AccountReceivableManagement.service_Imple.projectbilling_config.BillingOccurrenceServiceImpl
             billingOccurrenceService;
 
-    /** Temporary: forces applicability while project locations are country-only. */
-    private final com.AccountReceivableManagement.config.properties.TaxCalculationProperties taxProperties;
-
 //    private final BillingConfigurationService billingConfigurationService;
 
     /**
-     * Optional GST determination (state-level place of supply, LUT, SAC rates). Setter-injected so every existing
-     * construction of this service keeps working; absent, or without GST context for the customer, the calculation
-     * behaves exactly as before.
+     * GST determination (state-level place of supply, LUT, SAC rates). Setter-injected so existing constructions of
+     * this service keep compiling; it is always present in the application. A GST tax configuration is never
+     * calculated without it (see {@link #gstFor}); other regimes keep the jurisdiction comparison.
      */
     private com.AccountReceivableManagement.service_Imple.tax_compliance.GstDeterminationService gstDeterminationService;
 
@@ -97,17 +94,65 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
     }
 
     /**
-     * GST determination for the customer, when the approved company registration and customer tax profile exist.
-     * It replaces the country-level jurisdiction comparison (and its temporary override) with the real intra/inter
-     * state decision, and supplies the SAC rates (zero under a valid LUT).
+     * The GST determination of a supply taxed under a GST configuration: supplier = the approved default company
+     * registration, place of supply = the customer's approved tax profile, both in force on the supply date. It decides
+     * intra-state (CGST + SGST) versus inter-state / export / SEZ (IGST) and supplies the SAC rates (zero under a valid
+     * LUT). A GST configuration without that context is refused with the missing record named - the split between
+     * CGST + SGST and IGST is never guessed. Empty only for a non-GST configuration, which keeps the jurisdiction
+     * comparison.
      */
-    private Optional<com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination> gstDetermination(
-            UUID clientId, String projectSacCode) {
-        if (gstDeterminationService == null || taxComplianceProperties == null || clientId == null) {
+    private Optional<com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination> gstFor(
+            TaxConfiguration configuration, UUID clientId, String projectSacCode, java.time.LocalDate supplyDate) {
+        if (!isGstConfiguration(configuration)) {
             return Optional.empty();
         }
+        if (gstDeterminationService == null || taxComplianceProperties == null) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "GST cannot be determined: the GST determination service is not available.");
+        }
         // The project-level SAC chosen at billing setup comes first; the service falls back to the defaults.
-        return gstDeterminationService.determine(clientId, java.time.LocalDate.now(), projectSacCode, null);
+        return Optional.of(gstDeterminationService.determineForSupply(clientId, supplyDate, projectSacCode, null));
+    }
+
+    /**
+     * A tax configuration under the GST regime, or one whose components include a GST tax type (CGST, SGST, IGST or
+     * cess, as configured): the intra/inter-state choice between its components is a GST place-of-supply decision.
+     */
+    private boolean isGstConfiguration(TaxConfiguration configuration) {
+        if (configuration == null) {
+            return false;
+        }
+        if ("GST".equalsIgnoreCase(trimmed(configuration.getTaxRegime()))
+                || (configuration.getTaxRegimeMaster() != null
+                && "GST".equalsIgnoreCase(trimmed(configuration.getTaxRegimeMaster().getTaxRegimeCode())))) {
+            return true;
+        }
+        com.AccountReceivableManagement.config.properties.TaxComplianceProperties codes =
+                taxComplianceProperties != null ? taxComplianceProperties
+                        : new com.AccountReceivableManagement.config.properties.TaxComplianceProperties();
+        java.util.Set<String> gstTypes = java.util.Set.of(
+                codes.getCgstTaxTypeCode().toUpperCase(), codes.getSgstTaxTypeCode().toUpperCase(),
+                codes.getIgstTaxTypeCode().toUpperCase(), codes.getCessTaxTypeCode().toUpperCase());
+        return configuration.getComponents() != null && configuration.getComponents().stream()
+                .anyMatch(c -> c.getTaxType() != null && c.getTaxType().getTaxTypeCode() != null
+                        && gstTypes.contains(c.getTaxType().getTaxTypeCode().trim().toUpperCase()));
+    }
+
+    private static String trimmed(String value) {
+        return value == null ? null : value.trim();
+    }
+
+    /**
+     * Time of supply of an occurrence: its billing date, else the end of its billing period. Shared with
+     * {@link TaxRecalculationRecoveryService}, which must re-determine GST on the same date as the calculation.
+     */
+    static java.time.LocalDate supplyDate(BillingSchedule schedule) {
+        return schedule.getBillingDate() != null ? schedule.getBillingDate() : schedule.getPeriodEndDate();
+    }
+
+    /** Time of supply of a billing snapshot: the end of its billing period, else its start. */
+    private static java.time.LocalDate supplyDate(BillingSnapshot snapshot) {
+        return snapshot.getBillingPeriodEnd() != null ? snapshot.getBillingPeriodEnd() : snapshot.getBillingPeriodStart();
     }
 
     private BigDecimal effectiveRate(
@@ -193,10 +238,11 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
          * Determine transaction relationship.
          */
         Optional<com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination> gst =
-                gstDetermination(snapshot.getClientId(),
-                        gstDeterminationService == null || snapshot.getBillingConfigurationId() == null ? null
+                gstFor(configuration, snapshot.getClientId(),
+                        !isGstConfiguration(configuration) || snapshot.getBillingConfigurationId() == null ? null
                         : billingConfigurationRepository.findById(snapshot.getBillingConfigurationId())
-                        .map(BillingConfiguration::getSacCode).orElse(null));
+                        .map(BillingConfiguration::getSacCode).orElse(null),
+                        supplyDate(snapshot));
 
         TaxApplicabilityType transactionApplicability =
                 gst.map(com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination::applicability)
@@ -531,8 +577,9 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
         TaxConfiguration taxConfiguration = configurations.get(0);
 
         Optional<com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination> gst =
-                gstDetermination(configuration.getClient() != null ? configuration.getClient().getClientId() : null,
-                        configuration.getSacCode());
+                gstFor(taxConfiguration,
+                        configuration.getClient() != null ? configuration.getClient().getClientId() : null,
+                        configuration.getSacCode(), supplyDate(schedule));
 
         TaxApplicabilityType transactionApplicability = gst
                 .map(com.AccountReceivableManagement.service_Imple.tax_compliance.GstDetermination::applicability)
@@ -747,15 +794,11 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
     /**
      * Determines the transaction relationship from the
      * snapshot's source and destination jurisdictions.
+     * Used only for non-GST tax configurations; GST is decided by {@link #gstFor}.
      */
     private TaxApplicabilityType resolveApplicability(
             BillingSnapshot snapshot
     ) {
-
-        TaxApplicabilityType override = applicabilityOverride();
-        if (override != null) {
-            return override;
-        }
 
         String source =
                 normalize(
@@ -794,18 +837,12 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
      *
      * This ensures we compare country codes (e.g., "IN" == "IN") rather than comparing
      * a code with a location name (e.g., "IN" vs "India").
+     * Used only for non-GST tax configurations; GST is decided by {@link #gstFor}.
      */
     private TaxApplicabilityType resolveApplicabilityForSchedule(
             BillingSchedule schedule,
             BillingConfiguration configuration
     ) {
-
-        TaxApplicabilityType override = applicabilityOverride();
-        if (override != null) {
-            log.debug("Applicability override in effect for schedule {}: {} (ar.tax.applicability-override)",
-                    schedule.getBillingScheduleId(), override);
-            return override;
-        }
 
         String source = null;
         String destination = null;
@@ -845,21 +882,6 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
         return TaxApplicabilityType.DIFFERENT_JURISDICTION;
     }
 
-    /**
-     * The configured applicability override, or {@code null} when the
-     * jurisdictions are to be compared normally.
-     *
-     * <p>TEMPORARY (see {@code ar.tax.applicability-override}): a destination
-     * jurisdiction can only be resolved to a country today, so an Indian
-     * seller billing an Indian project always resolves SAME_JURISDICTION and
-     * is taxed CGST + SGST - a state-level split nothing here determined.
-     * Setting the override to DIFFERENT_JURISDICTION taxes those as IGST at
-     * the same total. Delete this method, its two call sites and
-     * {@code TaxCalculationProperties} once project locations carry state.
-     */
-    private TaxApplicabilityType applicabilityOverride() {
-        return taxProperties == null ? null : taxProperties.getApplicabilityOverride();
-    }
 
     /**
      * Names the exact missing prerequisite when no configured tax component

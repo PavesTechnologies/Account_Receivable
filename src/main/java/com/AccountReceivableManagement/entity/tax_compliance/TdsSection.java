@@ -41,6 +41,10 @@ public class TdsSection extends ApprovableTaxRecord {
     @Column(name = "section_name", nullable = false, length = 150)
     private String sectionName;
 
+    /** Income-tax Act, 1961 equivalent (e.g. 194J), kept for reference only; never used in a calculation. */
+    @Column(name = "old_section", length = 20)
+    private String oldSection;
+
     @Column(name = "nature_of_payment", length = 255)
     private String natureOfPayment;
 

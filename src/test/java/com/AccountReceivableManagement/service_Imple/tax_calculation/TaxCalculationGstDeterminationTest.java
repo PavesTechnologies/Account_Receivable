@@ -1,6 +1,5 @@
 package com.AccountReceivableManagement.service_Imple.tax_calculation;
 
-import com.AccountReceivableManagement.config.properties.TaxCalculationProperties;
 import com.AccountReceivableManagement.config.properties.TaxComplianceProperties;
 import com.AccountReceivableManagement.dto.tax_calculation.TaxCalculationResponseDto;
 import com.AccountReceivableManagement.entity.billing_data_acquisition.BillingSnapshot;
@@ -19,6 +18,7 @@ import com.AccountReceivableManagement.entity_enums.billing_data_acquisition.Bil
 import com.AccountReceivableManagement.entity_enums.tax_calculation.TaxApplicabilityType;
 import com.AccountReceivableManagement.entity_enums.tax_compliance.GstSupplyCategory;
 import com.AccountReceivableManagement.entity_enums.tax_compliance.GstTreatment;
+import com.AccountReceivableManagement.global_exception_handler.GlobalExceptionHandler;
 import com.AccountReceivableManagement.repo.billing_data_acquisition.BillingSnapshotRepository;
 import com.AccountReceivableManagement.repo.projectbilling_config.BillingConfigurationRepository;
 import com.AccountReceivableManagement.repo.projectbilling_config.BillingScheduleRepository;
@@ -39,13 +39,18 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * The tax engine's GST hook: with GST context for the customer, the determination (state-level place of supply,
- * SAC rates, LUT) replaces the country-level jurisdiction comparison; without it the engine is unchanged.
+ * The tax engine's GST hook on the snapshot (T&M) path: a GST configuration is always taxed from the GST
+ * determination (state-level place of supply, SAC rates, LUT) on the supply date; without GST context it is refused,
+ * never taxed from the country-level jurisdiction comparison.
  */
 class TaxCalculationGstDeterminationTest {
 
@@ -56,16 +61,17 @@ class TaxCalculationGstDeterminationTest {
 
     private TaxCalculationServiceImpl service;
     private GstDeterminationService determination;
+    private TaxCalculationRepository calculations;
 
     @BeforeEach
     void setUp() {
-        TaxCalculationRepository calculations = mock(TaxCalculationRepository.class);
+        calculations = mock(TaxCalculationRepository.class);
         BillingSnapshotRepository snapshots = mock(BillingSnapshotRepository.class);
         TaxConfigurationRepository configurations = mock(TaxConfigurationRepository.class);
         BillingConfigurationRepository billingConfigurations = mock(BillingConfigurationRepository.class);
         service = new TaxCalculationServiceImpl(calculations, snapshots, mock(BillingScheduleRepository.class),
                 configurations, mock(TaxRegionMasterRepository.class), billingConfigurations,
-                mock(BillingOccurrenceServiceImpl.class), new TaxCalculationProperties());
+                mock(BillingOccurrenceServiceImpl.class));
         determination = mock(GstDeterminationService.class);
         service.setGstDeterminationService(determination, new TaxComplianceProperties());
 
@@ -110,17 +116,29 @@ class TaxCalculationGstDeterminationTest {
     }
 
     @Test
-    void withoutGstContext_theCountryLevelComparisonIsUnchanged() {
-        when(determination.determine(any(), any(), any(), any())).thenReturn(Optional.empty());
+    void withoutGstContext_isRefused_insteadOfFallingBackToTheCountryLevelComparison() {
+        when(determination.determineForSupply(any(), any(), any(), any())).thenThrow(
+                new GlobalExceptionHandler.ValidationException("GST cannot be determined: no approved, active default "
+                        + "company GST registration is in force on the supply date 2026-07-31."));
+        assertThatThrownBy(() -> service.calculateTax(snapshotId))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("default company GST registration");
+        verify(calculations, never()).save(any());
+    }
+
+    @Test
+    void theSupplyDateIsTheEndOfTheBillingPeriod_notToday() {
+        when(determination.determineForSupply(any(), any(), any(), any()))
+                .thenReturn(determined(GstTreatment.INTRA_STATE, "9", "9", "0"));
         TaxCalculationResponseDto r = service.calculateTax(snapshotId);
         assertThat(r.getComponents()).extracting("taxTypeCode").containsExactlyInAnyOrder("CGST", "SGST");
-        assertThat(r.getTotalTaxAmount()).isEqualByComparingTo("18000");
+        verify(determination).determineForSupply(eq(clientId), eq(LocalDate.of(2026, 7, 31)), any(), any());
     }
 
     @Test
     void interStateCustomer_isTaxedIgstThoughBothPartiesAreInIndia() {
-        when(determination.determine(any(), any(), any(), any()))
-                .thenReturn(Optional.of(determined(GstTreatment.INTER_STATE, "0", "0", "18")));
+        when(determination.determineForSupply(any(), any(), any(), any()))
+                .thenReturn((determined(GstTreatment.INTER_STATE, "0", "0", "18")));
         TaxCalculationResponseDto r = service.calculateTax(snapshotId);
         assertThat(r.getComponents()).extracting("taxTypeCode").containsExactly("IGST");
         assertThat(r.getTotalTaxAmount()).isEqualByComparingTo("18000");
@@ -129,8 +147,8 @@ class TaxCalculationGstDeterminationTest {
 
     @Test
     void exportUnderLut_isZeroRatedWithAnIgstComponentAtZero() {
-        when(determination.determine(any(), any(), any(), any()))
-                .thenReturn(Optional.of(determined(GstTreatment.EXPORT_UNDER_LUT, "0", "0", "0")));
+        when(determination.determineForSupply(any(), any(), any(), any()))
+                .thenReturn((determined(GstTreatment.EXPORT_UNDER_LUT, "0", "0", "0")));
         TaxCalculationResponseDto r = service.calculateTax(snapshotId);
         assertThat(r.getComponents()).extracting("taxTypeCode").containsExactly("IGST");
         assertThat(r.getTotalTaxAmount()).isEqualByComparingTo("0");

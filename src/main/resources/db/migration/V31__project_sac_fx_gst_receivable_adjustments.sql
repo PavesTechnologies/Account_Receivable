@@ -1,14 +1,14 @@
 -- =====================================================================
--- V29 - Project-level SAC, INR values of GST snapshots, credit notes /
+-- V31 - Project-level SAC, INR values of GST snapshots, credit notes /
 --       debit notes / write-offs (receivable adjustments)
 -- =====================================================================
--- DEPENDS ON: V28 (invoice_tax_snapshot), billing_configuration,
+-- DEPENDS ON: V30 (invoice_tax_snapshot), billing_configuration,
 -- billing_configuration_snapshot.
 --
 -- ADDITIVE ONLY: 11 nullable columns on 3 existing tables, 1 new table.
 -- No existing column, index or row is changed; existing rows keep NULL:
 --   * billing_configuration.sac_code - optional project SAC; NULL keeps the
---     customer / company default SAC (the V28 behaviour).
+--     customer / company default SAC (the V30 behaviour).
 --   * billing_configuration_snapshot.previous_sac_code - rollback of edits.
 --   * invoice_tax_snapshot.*_inr / exchange_rate - GST in INR. Reports treat
 --     a NULL INR value of an INR document as its own amount.
@@ -17,7 +17,7 @@
 -- NOT executed by the application (Flyway is disabled by default, G-27):
 -- run by hand by a DBA. Not idempotent for the ALTER TABLE: run once.
 --
--- Run:  mysql --database=<ar_db> < V29__project_sac_fx_gst_receivable_adjustments.sql
+-- Run:  mysql --database=<ar_db> < V31__project_sac_fx_gst_receivable_adjustments.sql
 -- =====================================================================
 
 ALTER TABLE billing_configuration

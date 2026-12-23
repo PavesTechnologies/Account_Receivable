@@ -40,6 +40,39 @@ public interface CustomerTdsDeductionRepository extends JpaRepository<CustomerTd
             + "AND t.status = com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.ACTIVE")
     BigDecimal sumActiveBaseByInvoice(@Param("invoiceId") UUID invoiceId);
 
+    /**
+     * TDS base claimed on an invoice by ACTIVE deductions and claims PENDING_ACCEPTANCE: a pending claim reserves its
+     * base, so the same TDS cannot be claimed twice while Finance reviews the first claim.
+     */
+    @Query("SELECT COALESCE(SUM(t.baseAmount), 0) FROM CustomerTdsDeduction t WHERE t.invoiceId = :invoiceId "
+            + "AND t.status IN (com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.ACTIVE, "
+            + "com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.PENDING_ACCEPTANCE)")
+    BigDecimal sumClaimedBaseByInvoice(@Param("invoiceId") UUID invoiceId);
+
+    /** TDS claimed on a receivable and awaiting Finance acceptance (reserved; does not settle). */
+    @Query("SELECT COALESCE(SUM(t.deductedAmount), 0) FROM CustomerTdsDeduction t WHERE t.receivableId = :receivableId "
+            + "AND t.status = com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.PENDING_ACCEPTANCE")
+    BigDecimal sumPendingAcceptanceByReceivable(@Param("receivableId") UUID receivableId);
+
+    /**
+     * TDS claimed on a receivable, awaiting Finance acceptance AND supported by evidence (a stored document, its
+     * reference, a certificate or a certificate number - {@code TdsSettlementService.hasEvidence}): the amount no
+     * ordinary payment reminder asks for while Finance reviews it. Claims without evidence are not counted.
+     */
+    @Query("SELECT COALESCE(SUM(t.deductedAmount), 0) FROM CustomerTdsDeduction t WHERE t.receivableId = :receivableId "
+            + "AND t.status = com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.PENDING_ACCEPTANCE "
+            + "AND (t.supportingDocumentId IS NOT NULL OR t.certificateId IS NOT NULL "
+            + "OR (t.supportingDocumentReference IS NOT NULL AND TRIM(t.supportingDocumentReference) <> '') "
+            + "OR (t.certificateNumber IS NOT NULL AND TRIM(t.certificateNumber) <> ''))")
+    BigDecimal sumEvidencedPendingByReceivable(@Param("receivableId") UUID receivableId);
+
+    List<CustomerTdsDeduction> findByPaymentIdAndStatusIn(UUID paymentId, Collection<TdsDeductionStatus> statuses);
+
+    List<CustomerTdsDeduction> findByPaymentAllocationIdAndStatusIn(UUID paymentAllocationId,
+                                                                   Collection<TdsDeductionStatus> statuses);
+
+    List<CustomerTdsDeduction> findByStatusOrderByRecordedAtAsc(TdsDeductionStatus status);
+
     /** ACTIVE TDS deducted on an invoice. */
     @Query("SELECT COALESCE(SUM(t.deductedAmount), 0) FROM CustomerTdsDeduction t WHERE t.invoiceId = :invoiceId "
             + "AND t.status = com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.ACTIVE")

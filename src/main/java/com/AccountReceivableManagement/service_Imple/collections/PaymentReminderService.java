@@ -78,6 +78,12 @@ import java.util.UUID;
  * the minimum interval, and no open commitment is PENDING or PARTIALLY_FULFILLED (i.e. within its agreed dates; a
  * BROKEN_PROMISE makes the invoice eligible again). The commitment status is read from Promise-to-Pay, never changed.
  * <p>
+ * <b>Customer TDS claims</b>: a reminder asks for the <i>remindable</i> amount = outstanding balance - customer TDS
+ * claims awaiting Finance acceptance that carry supporting evidence (the customer says it paid that part as TDS and
+ * Finance is reviewing it). When nothing else is owed the invoice is not eligible ({@code TDS_CLAIM_UNDER_REVIEW}, not
+ * overridable). Accepted TDS is already out of the outstanding balance; rejected claims and claims without evidence
+ * are owed and reminded as before. Eligibility only: the outstanding balance, aging and escalation are unchanged.
+ * <p>
  * <b>Sending</b> (manual or scheduler): a conditional UPDATE claims the reminder (one sender only), eligibility is
  * re-checked and the email rendered and recorded with its Message-ID in that transaction, the existing SMTP
  * {@link EmailService} is called outside any transaction, then SENT/SIMULATED or FAILED is recorded. SENT means the
@@ -125,6 +131,8 @@ public class PaymentReminderService {
     /** Read-only transactions for the calendar: a calendar read can never write. */
     private final TransactionTemplate readTx;
     private final Clock clock;
+    /** Customer TDS claims under Finance review (optional: without it no claim is excluded - the earlier behaviour). */
+    private com.AccountReceivableManagement.repo.tax_compliance.CustomerTdsDeductionRepository tdsClaims;
 
     @Autowired
     public PaymentReminderService(PaymentReminderPolicyRepository policyRepository,
@@ -168,6 +176,11 @@ public class PaymentReminderService {
         this.readTx = new TransactionTemplate(transactionManager);
         this.readTx.setReadOnly(true);
         this.clock = clock;
+    }
+
+    @Autowired(required = false)
+    public void setTdsClaims(com.AccountReceivableManagement.repo.tax_compliance.CustomerTdsDeductionRepository tdsClaims) {
+        this.tdsClaims = tdsClaims;
     }
 
     // ================================================================ policy
@@ -289,10 +302,26 @@ public class PaymentReminderService {
     /** Everything known about one outstanding-candidate invoice today. */
     record Position(Receivable receivable, Invoice invoice, String recipient, LocalDate today, long daysOverdue,
                     ReminderStage stage, PaymentReminderRule currentRule, CollectionsDtos.PromiseRow commitment,
-                    long sentCount, PaymentReminder lastSent, IneligibleReason reason) {
+                    long sentCount, PaymentReminder lastSent, IneligibleReason reason, BigDecimal tdsClaimUnderReview) {
         boolean eligible() {
             return reason == null;
         }
+
+        /** What an ordinary payment reminder asks for: the outstanding balance less claims under Finance review. */
+        BigDecimal remindable() {
+            BigDecimal outstanding = receivable.getOutstandingBalance() == null ? BigDecimal.ZERO
+                    : receivable.getOutstandingBalance();
+            return outstanding.subtract(tdsClaimUnderReview).max(BigDecimal.ZERO);
+        }
+    }
+
+    /** Evidenced customer TDS claims awaiting Finance acceptance on the receivable. */
+    private BigDecimal tdsClaimUnderReview(Receivable r) {
+        if (tdsClaims == null || r.getReceivableId() == null) {
+            return BigDecimal.ZERO;
+        }
+        BigDecimal claimed = tdsClaims.sumEvidencedPendingByReceivable(r.getReceivableId());
+        return claimed == null ? BigDecimal.ZERO : claimed;
     }
 
     private Position position(Receivable r, Policy policy) {
@@ -317,6 +346,7 @@ public class PaymentReminderService {
         String recipient = recipient(invoice, r.getClientId());
         PaymentReminderPolicy p = policy.entity();
 
+        BigDecimal underReview = tdsClaimUnderReview(r);
         IneligibleReason reason = null;
         if (!isDispatched(invoice)) {
             reason = IneligibleReason.INVOICE_NOT_SENT;
@@ -324,6 +354,8 @@ public class PaymentReminderService {
             reason = IneligibleReason.NO_DUE_DATE;
         } else if (r.getOutstandingBalance() == null || r.getOutstandingBalance().signum() <= 0) {
             reason = IneligibleReason.FULLY_PAID;
+        } else if (underReview.signum() > 0 && r.getOutstandingBalance().compareTo(underReview) <= 0) {
+            reason = IneligibleReason.TDS_CLAIM_UNDER_REVIEW;
         } else if (recipient == null) {
             reason = IneligibleReason.NO_RECIPIENT;
         } else if (sent >= p.getMaxRemindersPerInvoice()) {
@@ -335,7 +367,8 @@ public class PaymentReminderService {
                 && last.getSentAt().toLocalDate().plusDays(p.getMinIntervalDays()).isAfter(today)) {
             reason = IneligibleReason.TOO_SOON;
         }
-        return new Position(r, invoice, recipient, today, daysOverdue, stage, rule, commitment, sent, last, reason);
+        return new Position(r, invoice, recipient, today, daysOverdue, stage, rule, commitment, sent, last, reason,
+                underReview);
     }
 
     /**
@@ -412,7 +445,8 @@ public class PaymentReminderService {
                 p.currentRule() != null ? p.currentRule().getOffsetDays() : null, p.eligible(), p.reason(),
                 p.sentCount(), p.lastSent() != null ? p.lastSent().getSentAt() : null, next,
                 p.commitment() != null ? p.commitment().status() : null,
-                p.commitment() != null ? p.commitment().nextPromisedDate() : null, escalation);
+                p.commitment() != null ? p.commitment().nextPromisedDate() : null, escalation,
+                p.tdsClaimUnderReview(), p.remindable());
     }
 
     // ================================================================ manual scheduling
@@ -580,8 +614,14 @@ public class PaymentReminderService {
             Map<String, String> values = values(p);
             String subject = r.getCustomSubject() != null ? ReminderTemplates.render(r.getCustomSubject(), values)
                     : ReminderTemplates.render(subjectTemplate(policy, p.stage()), values);
-            String body = r.getCustomBody() != null ? ReminderTemplates.render(r.getCustomBody(), values)
-                    : ReminderTemplates.render(bodyTemplate(policy, p.stage()), values);
+            String bodyTemplate = r.getCustomBody() != null ? r.getCustomBody() : bodyTemplate(policy, p.stage());
+            String body = ReminderTemplates.render(bodyTemplate, values);
+            if (p.tdsClaimUnderReview().signum() > 0 && !bodyTemplate.contains("tdsClaimUnderReview")) {
+                // the amount asked for excludes the claim: say so, so the figures in the email reconcile
+                body = body + "\n\nNote: the outstanding amount above excludes your TDS deduction of "
+                        + p.receivable().getCurrencyCode() + " " + money(p.tdsClaimUnderReview())
+                        + ", which our Finance team is reviewing against the documents you provided.";
+            }
             if (subject.length() > 255) {
                 subject = subject.substring(0, 255);
             }
@@ -594,10 +634,14 @@ public class PaymentReminderService {
             r.setSubject(subject);
             r.setBody(body);
             r.setCurrencyCode(p.receivable().getCurrencyCode());
-            r.setOutstandingAtSend(p.receivable().getOutstandingBalance());
+            // the amount the reminder asks for (outstanding less TDS claims under Finance review)
+            r.setOutstandingAtSend(p.remindable());
             reminderRepository.save(r);
             event(r, ReminderEventType.SEND_REQUESTED, "Attempt " + r.getAttempts() + " to " + p.recipient()
-                    + ", outstanding " + r.getCurrencyCode() + " " + money(r.getOutstandingAtSend()) + ", Message-ID "
+                    + ", outstanding " + r.getCurrencyCode() + " " + money(r.getOutstandingAtSend())
+                    + (p.tdsClaimUnderReview().signum() > 0 ? " (excludes TDS claim under Finance review "
+                    + money(p.tdsClaimUnderReview()) + "; balance " + money(p.receivable().getOutstandingBalance()) + ")"
+                    : "") + ", Message-ID "
                     + r.getMessageId() + (r.getOverrideReason() != null ? ", override: " + r.getOverrideReason() : ""),
                     actor);
             return new Prepared(r.getMessageId(), p.recipient(), subject, body);
@@ -1209,10 +1253,15 @@ public class PaymentReminderService {
         };
     }
 
-    /** Template values from persisted records only; the outstanding balance is Payment Tracking's. */
+    /**
+     * Template values from persisted records only; the outstanding balance is Payment Tracking's. outstandingAmount is
+     * what the reminder asks for: the balance less customer TDS claims under Finance review (equal to the balance when
+     * there are none); tdsClaimUnderReview shows the excluded claim.
+     */
     private static Map<String, String> values(Position p) {
         Receivable r = p.receivable();
-        BigDecimal outstanding = r.getOutstandingBalance();
+        BigDecimal balance = r.getOutstandingBalance();
+        BigDecimal outstanding = p.remindable();
         Map<String, String> v = new LinkedHashMap<>();
         v.put("customerName", r.getClientName() != null ? r.getClientName() : "Customer");
         v.put("invoiceNumber", r.getInvoiceNumber());
@@ -1220,8 +1269,9 @@ public class PaymentReminderService {
         v.put("dueDate", String.valueOf(r.getDueDate()));
         v.put("currency", r.getCurrencyCode());
         v.put("invoiceAmount", money(r.getInvoiceAmount()));
-        v.put("paidAmount", money(r.getInvoiceAmount().subtract(outstanding)));
+        v.put("paidAmount", money(r.getInvoiceAmount().subtract(balance)));
         v.put("outstandingAmount", money(outstanding));
+        v.put("tdsClaimUnderReview", money(p.tdsClaimUnderReview()));
         v.put("daysOverdue", String.valueOf(p.daysOverdue()));
         v.put("daysUntilDue", String.valueOf(Math.max(0, ChronoUnit.DAYS.between(p.today(), r.getDueDate()))));
         return v;
@@ -1240,6 +1290,10 @@ public class PaymentReminderService {
                     + ").";
             case TOO_SOON -> "A reminder was sent on " + p.lastSent().getSentAt().toLocalDate()
                     + ", within the minimum interval.";
+            case TDS_CLAIM_UNDER_REVIEW -> "The customer's TDS claim of " + money(p.tdsClaimUnderReview())
+                    + " (with supporting evidence) covers the outstanding balance "
+                    + money(p.receivable().getOutstandingBalance()) + " and awaits Finance acceptance; no payment "
+                    + "reminder is sent for it until Finance accepts or rejects it.";
         };
     }
 

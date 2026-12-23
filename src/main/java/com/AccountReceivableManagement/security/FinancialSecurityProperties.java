@@ -88,6 +88,10 @@ public class FinancialSecurityProperties {
         @NotNull
         private List<String> tdsSettlementAuthorities = new ArrayList<>();
 
+        /** May accept or reject customer TDS claims (maker-checker). Empty = the default (Finance Manager). */
+        @NotNull
+        private List<String> tdsAcceptanceAuthorities = new ArrayList<>();
+
         /** May reverse customer TDS deductions. Empty = the default (either finance role). */
         @NotNull
         private List<String> tdsReversalAuthorities = new ArrayList<>();
@@ -111,6 +115,14 @@ public class FinancialSecurityProperties {
         /** May approve / reject / cancel credit notes, debit notes and write-offs. Empty = Finance Manager. */
         @NotNull
         private List<String> receivableAdjustmentApprovalAuthorities = new ArrayList<>();
+
+        /** May create, edit, submit and reopen exchange rates. Empty = Finance Executive. */
+        @NotNull
+        private List<String> exchangeRateMaintenanceAuthorities = new ArrayList<>();
+
+        /** May approve / reject / deactivate exchange rates. Empty = Finance Manager. */
+        @NotNull
+        private List<String> exchangeRateApprovalAuthorities = new ArrayList<>();
 
         /**
          * Maker-checker: the user who submitted a billing configuration or an

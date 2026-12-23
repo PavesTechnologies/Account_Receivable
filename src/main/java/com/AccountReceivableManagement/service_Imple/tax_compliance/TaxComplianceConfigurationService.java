@@ -158,6 +158,7 @@ public class TaxComplianceConfigurationService {
         }
         s.setSectionCode(r.sectionCode().trim().toUpperCase());
         s.setSectionName(r.sectionName().trim());
+        s.setOldSection(r.oldSection() == null || r.oldSection().isBlank() ? null : r.oldSection().trim().toUpperCase());
         s.setNatureOfPayment(blankToNull(r.natureOfPayment()));
         s.setDescription(blankToNull(r.description()));
         s.setTdsRate(r.tdsRate());
@@ -182,7 +183,8 @@ public class TaxComplianceConfigurationService {
                 Boolean.TRUE.equals(s.getPanRequired()), s.getThresholdAmount(), s.getThresholdType(),
                 s.getCalculationBasis(), Boolean.TRUE.equals(s.getLowerDeductionAllowed()), s.getDeductionConditions(),
                 s.getEffectiveFrom(), s.getEffectiveTo(), approvalView(s),
-                withHistory ? audit.history(TaxRecordType.TDS_SECTION, s.getTdsSectionId()) : List.of());
+                withHistory ? audit.history(TaxRecordType.TDS_SECTION, s.getTdsSectionId()) : List.of(),
+                s.getOldSection());
     }
 
     private static String describe(TdsSection s) {
@@ -190,6 +192,197 @@ public class TaxComplianceConfigurationService {
                 + (s.getEffectiveTo() != null ? " to " + s.getEffectiveTo() : "") + ", basis " + s.getCalculationBasis()
                 + ", threshold " + s.getThresholdType()
                 + (s.getThresholdAmount() != null ? " " + s.getThresholdAmount() : "");
+    }
+
+    // ------------------------------------------------------------ TDS section import (Excel / CSV, read by the browser)
+
+    private static final jakarta.validation.Validator ROW_VALIDATOR =
+            jakarta.validation.Validation.buildDefaultValidatorFactory().getValidator();
+
+    /** Validates an import without saving anything: every row is NEW, DUPLICATE or ERROR. */
+    @Transactional(readOnly = true)
+    public TaxComplianceDtos.TdsSectionImportResult previewTdsSectionImport(TaxComplianceDtos.TdsSectionImportRequest request) {
+        authorizer.requirePermission(FinancialAction.TAX_CONFIGURATION_MAINTENANCE);
+        return evaluateTdsSectionImport(request).result(request.fileName(), false);
+    }
+
+    /**
+     * Imports a TDS section master. All-or-nothing: any ERROR row refuses the whole file. NEW rows are created exactly
+     * like a single create - PENDING_APPROVAL, audited, approved later by a Finance Manager other than the maker;
+     * DUPLICATE rows (identical to an existing version) are skipped. Existing records are never changed.
+     */
+    @Transactional
+    public TaxComplianceDtos.TdsSectionImportResult importTdsSections(TaxComplianceDtos.TdsSectionImportRequest request) {
+        Actor actor = authorizer.requirePermission(FinancialAction.TAX_CONFIGURATION_MAINTENANCE);
+        SectionImport evaluation = evaluateTdsSectionImport(request);
+        if (evaluation.errors() > 0) {
+            throw new GlobalExceptionHandler.ValidationException(evaluation.errors() + " row(s) of the file have errors, "
+                    + "so nothing was imported. Preview the file, fix those rows and upload it again.");
+        }
+        String file = request.fileName() == null || request.fileName().isBlank() ? "the uploaded file" : request.fileName().trim();
+        List<TaxComplianceDtos.TdsSectionImportRowResult> rows = new java.util.ArrayList<>();
+        for (SectionImportRow row : evaluation.rows()) {
+            if (row.outcome() != TaxComplianceDtos.TdsSectionImportOutcome.NEW) {
+                rows.add(row.view(null));
+                continue;
+            }
+            TdsSection section = TdsSection.builder().approvalStatus(ApprovalStatus.PENDING_APPROVAL)
+                    .createdBy(actor.label()).createdByUserId(actor.userId()).build();
+            applyTdsSection(section, row.request());
+            section = tdsSectionRepository.save(section);
+            audit.record(TaxRecordType.TDS_SECTION, section.getTdsSectionId(), "CREATED", null,
+                    ApprovalStatus.PENDING_APPROVAL.name(), "Imported from " + file + " (row " + row.rowNumber() + "): "
+                            + describe(section), actor);
+            rows.add(row.view(section.getTdsSectionId()));
+        }
+        return new SectionImport(evaluation.rows()).result(request.fileName(), true, rows);
+    }
+
+    private record SectionImportRow(int rowNumber, TaxComplianceDtos.TdsSectionRequest request, String sectionCode,
+                                    TaxComplianceDtos.TdsSectionImportOutcome outcome, List<String> messages,
+                                    TdsSection candidate) {
+        TaxComplianceDtos.TdsSectionImportRowResult view(UUID createdId) {
+            return new TaxComplianceDtos.TdsSectionImportRowResult(rowNumber, sectionCode, outcome, messages, createdId);
+        }
+    }
+
+    private record SectionImport(List<SectionImportRow> rows) {
+        long count(TaxComplianceDtos.TdsSectionImportOutcome outcome) {
+            return rows.stream().filter(r -> r.outcome() == outcome).count();
+        }
+
+        long errors() {
+            return count(TaxComplianceDtos.TdsSectionImportOutcome.ERROR);
+        }
+
+        TaxComplianceDtos.TdsSectionImportResult result(String fileName, boolean imported) {
+            return result(fileName, imported, rows.stream().map(r -> r.view(null)).toList());
+        }
+
+        TaxComplianceDtos.TdsSectionImportResult result(String fileName, boolean imported,
+                                                       List<TaxComplianceDtos.TdsSectionImportRowResult> views) {
+            return new TaxComplianceDtos.TdsSectionImportResult(fileName, imported, rows.size(),
+                    (int) count(TaxComplianceDtos.TdsSectionImportOutcome.NEW),
+                    (int) count(TaxComplianceDtos.TdsSectionImportOutcome.DUPLICATE), (int) errors(), views);
+        }
+    }
+
+    private SectionImport evaluateTdsSectionImport(TaxComplianceDtos.TdsSectionImportRequest request) {
+        if (request == null || request.rows() == null || request.rows().isEmpty()) {
+            throw new GlobalExceptionHandler.ValidationException("The file has no section rows.");
+        }
+        List<SectionImportRow> rows = new java.util.ArrayList<>();
+        List<SectionImportRow> accepted = new java.util.ArrayList<>(); // NEW rows, for overlaps inside the file
+        int index = 0;
+        for (TaxComplianceDtos.TdsSectionImportRow input : request.rows()) {
+            index++;
+            int rowNumber = input != null && input.rowNumber() != null ? input.rowNumber() : index;
+            TaxComplianceDtos.TdsSectionRequest r = input == null ? null : input.section();
+            List<String> messages = new java.util.ArrayList<>();
+            String code = r == null || r.sectionCode() == null ? null : r.sectionCode().trim().toUpperCase();
+            if (r == null) {
+                rows.add(new SectionImportRow(rowNumber, null, null, TaxComplianceDtos.TdsSectionImportOutcome.ERROR,
+                        List.of("The row is empty."), null));
+                continue;
+            }
+            ROW_VALIDATOR.validate(r).stream()
+                    .map(v -> label(v.getPropertyPath().toString()) + ": " + v.getMessage())
+                    .sorted().forEach(messages::add);
+            TdsSection candidate = null;
+            if (messages.isEmpty()) {
+                candidate = new TdsSection();
+                try {
+                    applyTdsSection(candidate, r);
+                } catch (GlobalExceptionHandler.ValidationException e) {
+                    messages.add(e.getMessage());
+                    candidate = null;
+                }
+            }
+            TaxComplianceDtos.TdsSectionImportOutcome outcome = TaxComplianceDtos.TdsSectionImportOutcome.NEW;
+            if (candidate != null) {
+                for (TdsSection existing : tdsSectionRepository.findBySectionCodeIgnoreCaseOrderByEffectiveFromDesc(code)) {
+                    boolean live = Boolean.TRUE.equals(existing.getIsActive())
+                            && (existing.getApprovalStatus() == ApprovalStatus.APPROVED
+                            || existing.getApprovalStatus() == ApprovalStatus.PENDING_APPROVAL);
+                    if (!live) {
+                        continue;
+                    }
+                    if (sameSection(existing, candidate)) {
+                        outcome = TaxComplianceDtos.TdsSectionImportOutcome.DUPLICATE;
+                        messages.add("Already exists (" + existing.getApprovalStatus() + ", from "
+                                + existing.getEffectiveFrom() + "): skipped.");
+                        break;
+                    }
+                    if (overlaps(existing.getEffectiveFrom(), existing.getEffectiveTo(), candidate.getEffectiveFrom(),
+                            candidate.getEffectiveTo())) {
+                        messages.add("Overlaps the " + existing.getApprovalStatus() + " version of " + code + " ("
+                                + existing.getEffectiveFrom() + " .. " + (existing.getEffectiveTo() != null
+                                ? existing.getEffectiveTo() : "open") + ") with different values. End that version, "
+                                + "or give this row other effective dates or another section code.");
+                    }
+                }
+                for (SectionImportRow earlier : accepted) {
+                    if (earlier.sectionCode().equals(code) && overlaps(earlier.candidate().getEffectiveFrom(),
+                            earlier.candidate().getEffectiveTo(), candidate.getEffectiveFrom(), candidate.getEffectiveTo())) {
+                        messages.add("Overlaps row " + earlier.rowNumber() + " of this file (same section code). Each "
+                                + "date must resolve to one version: use different codes or effective dates.");
+                    }
+                }
+            }
+            boolean error = candidate == null || (outcome == TaxComplianceDtos.TdsSectionImportOutcome.NEW && !messages.isEmpty());
+            if (error) {
+                outcome = TaxComplianceDtos.TdsSectionImportOutcome.ERROR;
+            }
+            SectionImportRow row = new SectionImportRow(rowNumber, r, code, outcome, List.copyOf(messages), candidate);
+            rows.add(row);
+            if (outcome == TaxComplianceDtos.TdsSectionImportOutcome.NEW) {
+                accepted.add(row);
+            }
+        }
+        return new SectionImport(rows);
+    }
+
+    private static String label(String property) {
+        return switch (property) {
+            case "sectionCode" -> "Section code";
+            case "sectionName" -> "Section name";
+            case "oldSection" -> "Old section";
+            case "natureOfPayment" -> "Nature of payment";
+            case "tdsRate" -> "TDS rate";
+            case "rateWithoutPan" -> "Rate without PAN";
+            case "thresholdAmount" -> "Threshold amount";
+            case "thresholdType" -> "Threshold type";
+            case "calculationBasis" -> "Calculation basis";
+            case "deductionConditions" -> "Deduction conditions";
+            case "effectiveFrom" -> "Effective from";
+            default -> property;
+        };
+    }
+
+    private static boolean overlaps(LocalDate aFrom, LocalDate aTo, LocalDate bFrom, LocalDate bTo) {
+        LocalDate aEnd = aTo != null ? aTo : LocalDate.MAX;
+        LocalDate bEnd = bTo != null ? bTo : LocalDate.MAX;
+        return !aFrom.isAfter(bEnd) && !bFrom.isAfter(aEnd);
+    }
+
+    /** Same version: every value a calculation reads, plus the period and names. Notes and descriptions are ignored. */
+    private static boolean sameSection(TdsSection a, TdsSection b) {
+        return a.getSectionCode().equalsIgnoreCase(b.getSectionCode())
+                && Objects.equals(a.getSectionName(), b.getSectionName())
+                && Objects.equals(a.getNatureOfPayment(), b.getNatureOfPayment())
+                && sameAmount(a.getTdsRate(), b.getTdsRate())
+                && sameAmount(a.getRateWithoutPan(), b.getRateWithoutPan())
+                && Objects.equals(a.getPanRequired(), b.getPanRequired())
+                && sameAmount(a.getThresholdAmount(), b.getThresholdAmount())
+                && a.getThresholdType() == b.getThresholdType()
+                && a.getCalculationBasis() == b.getCalculationBasis()
+                && Objects.equals(a.getLowerDeductionAllowed(), b.getLowerDeductionAllowed())
+                && Objects.equals(a.getEffectiveFrom(), b.getEffectiveFrom())
+                && Objects.equals(a.getEffectiveTo(), b.getEffectiveTo());
+    }
+
+    private static boolean sameAmount(BigDecimal a, BigDecimal b) {
+        return a == null ? b == null : b != null && a.compareTo(b) == 0;
     }
 
     // ================================================================ GST registrations
@@ -264,6 +457,12 @@ public class TaxComplianceConfigurationService {
     @Transactional(readOnly = true)
     public java.util.Optional<CompanyGstRegistration> defaultRegistrationOn(LocalDate date) {
         return registrationRepository.findByIsDefaultTrue().stream().filter(r -> r.usable(date)).findFirst();
+    }
+
+    /** Every registration marked default, whatever its status or dates; used only to explain why none is usable. */
+    @Transactional(readOnly = true)
+    public List<CompanyGstRegistration> defaultRegistrations() {
+        return registrationRepository.findByIsDefaultTrue();
     }
 
     private void applyRegistration(CompanyGstRegistration r, TaxComplianceDtos.GstRegistrationRequest q) {
@@ -712,6 +911,12 @@ public class TaxComplianceConfigurationService {
         }
         return profileRepository.findByClientIdOrderByEffectiveFromDesc(clientId).stream()
                 .filter(p -> p.usable(date)).findFirst();
+    }
+
+    /** Every tax profile of a client, newest first, whatever its status; used only to explain why none is usable. */
+    @Transactional(readOnly = true)
+    public List<CustomerTaxProfile> profilesOf(UUID clientId) {
+        return clientId == null ? List.of() : profileRepository.findByClientIdOrderByEffectiveFromDesc(clientId);
     }
 
     private void applyProfile(CustomerTaxProfile p, TaxComplianceDtos.CustomerTaxProfileRequest r) {

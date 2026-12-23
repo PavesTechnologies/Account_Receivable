@@ -99,12 +99,16 @@ public class ReceivableReportingRepository {
     }
 
     /**
-     * Customer TDS settled per receivable as of {@code endExclusive}: deductions recorded before it and not reversed
-     * before it (the {@link #allocatedAsOf} rule applied to {@code CustomerTdsDeduction}). One grouped query.
+     * Customer TDS settled per receivable as of {@code endExclusive}: deductions accepted before it and not reversed
+     * before it (the {@link #allocatedAsOf} rule applied to {@code CustomerTdsDeduction}). Claims awaiting acceptance
+     * and rejected claims never settled anything; rows recorded before acceptance existed settle from recorded_at.
+     * One grouped query.
      */
     public Map<UUID, BigDecimal> tdsSettledAsOf(LocalDateTime endExclusive, UUID clientId) {
         String jpql = "select t.receivableId, sum(t.deductedAmount) from CustomerTdsDeduction t "
-                + "where t.recordedAt < :end and (t.reversedAt is null or t.reversedAt >= :end) "
+                + "where t.status in (com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.ACTIVE, "
+                + "com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.REVERSED) "
+                + "and coalesce(t.acceptedAt, t.recordedAt) < :end and (t.reversedAt is null or t.reversedAt >= :end) "
                 + (clientId != null ? "and t.clientId = :clientId " : "")
                 + "group by t.receivableId";
         TypedQuery<Object[]> query = em.createQuery(jpql, Object[].class).setParameter("end", endExclusive);
@@ -149,6 +153,42 @@ public class ReceivableReportingRepository {
                 .setParameter("clientId", clientId).getResultList();
     }
 
+    /**
+     * Accepted customer TDS already RECONCILED (certificate and tax credit verified) per receivable as of
+     * {@code endExclusive}. The verification state is not versioned: a deduction counts when it is ACTIVE and RECONCILED
+     * now and was reconciled (or, without a timestamp, accepted) before the reporting date.
+     */
+    public Map<UUID, BigDecimal> tdsReconciledAsOf(LocalDateTime endExclusive, UUID clientId) {
+        String jpql = "select t.receivableId, sum(t.deductedAmount) from CustomerTdsDeduction t "
+                + "where t.status = com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.ACTIVE "
+                + "and t.reconciliationStatus = com.AccountReceivableManagement.entity_enums.tax_compliance.TdsReconciliationStatus.RECONCILED "
+                + "and coalesce(t.reconciledAt, t.acceptedAt, t.recordedAt) < :end "
+                + (clientId != null ? "and t.clientId = :clientId " : "")
+                + "group by t.receivableId";
+        TypedQuery<Object[]> query = em.createQuery(jpql, Object[].class).setParameter("end", endExclusive);
+        if (clientId != null) {
+            query.setParameter("clientId", clientId);
+        }
+        Map<UUID, BigDecimal> result = new HashMap<>();
+        for (Object[] row : query.getResultList()) {
+            result.put((UUID) row[0], (BigDecimal) row[1]);
+        }
+        return result;
+    }
+
+    /** Customer TDS claims awaiting Finance acceptance now, per currency (they settle nothing yet). */
+    public Map<String, BigDecimal> tdsPendingAcceptanceByCurrency(UUID clientId) {
+        Map<String, BigDecimal> result = new HashMap<>();
+        for (Object[] row : em.createQuery("select upper(t.currencyCode), sum(t.deductedAmount) from CustomerTdsDeduction t "
+                        + "where t.clientId = :clientId and t.status = "
+                        + "com.AccountReceivableManagement.entity_enums.tax_compliance.TdsDeductionStatus.PENDING_ACCEPTANCE "
+                        + "group by upper(t.currencyCode)", Object[].class)
+                .setParameter("clientId", clientId).getResultList()) {
+            result.put((String) row[0], (BigDecimal) row[1]);
+        }
+        return result;
+    }
+
     /** Every customer TDS deduction (any status) of a client, for the ledger. */
     public List<com.AccountReceivableManagement.entity.tax_compliance.CustomerTdsDeduction> tdsOfClient(UUID clientId) {
         return em.createQuery("select t from CustomerTdsDeduction t where t.clientId = :clientId",
@@ -164,7 +204,7 @@ public class ReceivableReportingRepository {
         List<Object[]> rows = new java.util.ArrayList<>();
         List<UUID> ids = List.copyOf(receivableIds);
         for (int from = 0; from < ids.size(); from += 500) {
-            rows.addAll(em.createQuery("select t.receivableId, t.deductedAmount, t.recordedAt, t.deductionDate, "
+            rows.addAll(em.createQuery("select t.receivableId, t.deductedAmount, coalesce(t.acceptedAt, t.recordedAt), t.deductionDate, "
                             + "t.tdsDeductionId from CustomerTdsDeduction t where t.receivableId in :ids "
                             + "and t.status = :active", Object[].class)
                     .setParameter("ids", ids.subList(from, Math.min(from + 500, ids.size())))

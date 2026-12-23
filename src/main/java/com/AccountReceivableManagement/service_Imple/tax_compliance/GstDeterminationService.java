@@ -66,6 +66,61 @@ public class GstDeterminationService {
         return Optional.of(determine(registration.get(), profile.get(), date, sacCode, invoiceValueForClassification));
     }
 
+    /**
+     * Determination for a GST supply, which must not be taxed without it: the approved default company registration
+     * and the customer's approved tax profile must both be in force on the supply date. Never empty - a missing or
+     * out-of-date record is refused with a message that names it, so no intra/inter-state split is ever guessed.
+     */
+    @Transactional(readOnly = true)
+    public GstDetermination determineForSupply(UUID clientId, LocalDate supplyDate, String sacCode,
+                                               BigDecimal invoiceValueForClassification) {
+        if (supplyDate == null) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "GST cannot be determined: the supply date of this billing is not known.");
+        }
+        CompanyGstRegistration registration = configuration.defaultRegistrationOn(supplyDate)
+                .orElseThrow(() -> new GlobalExceptionHandler.ValidationException(missingRegistration(supplyDate)));
+        if (clientId == null) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "GST cannot be determined: this billing has no client, so its place of supply is unknown.");
+        }
+        CustomerTaxProfile profile = configuration.profileOn(clientId, supplyDate)
+                .orElseThrow(() -> new GlobalExceptionHandler.ValidationException(missingProfile(clientId, supplyDate)));
+        return determine(registration, profile, supplyDate, sacCode, invoiceValueForClassification);
+    }
+
+    private String missingRegistration(LocalDate supplyDate) {
+        String prefix = "GST cannot be determined: no approved, active default company GST registration is in force on "
+                + "the supply date " + supplyDate + ". ";
+        List<CompanyGstRegistration> defaults = configuration.defaultRegistrations();
+        if (defaults.isEmpty()) {
+            return prefix + "No registration is marked as the default registration for invoicing - mark the company's "
+                    + "registration as the default in Tax > GST Configuration and have it approved.";
+        }
+        CompanyGstRegistration r = defaults.get(0);
+        return prefix + "The default registration " + r.getGstin() + " is " + r.getApprovalStatus()
+                + (Boolean.TRUE.equals(r.getIsActive()) ? "" : ", inactive") + " and effective " + period(
+                r.getEffectiveFrom(), r.getEffectiveTo()) + ".";
+    }
+
+    private String missingProfile(UUID clientId, LocalDate supplyDate) {
+        String prefix = "GST cannot be determined: the customer has no approved, active tax profile in force on the "
+                + "supply date " + supplyDate + ", so the place of supply is unknown. ";
+        List<CustomerTaxProfile> profiles = configuration.profilesOf(clientId);
+        if (profiles.isEmpty()) {
+            return prefix + "Create the customer's tax profile in Tax > Customer Tax Profiles and have it approved.";
+        }
+        CustomerTaxProfile p = profiles.get(0);
+        return prefix + "Its latest profile (" + (p.getClientName() != null ? p.getClientName() : clientId) + ") is "
+                + p.getApprovalStatus() + (Boolean.TRUE.equals(p.getIsActive()) ? "" : ", inactive") + " and effective "
+                + period(p.getEffectiveFrom(), p.getEffectiveTo()) + " - revise its effective dates to cover "
+                + supplyDate + " and have it approved.";
+    }
+
+    private static String period(LocalDate from, LocalDate to) {
+        return "from " + from + (to == null ? " (open-ended)" : " to " + to);
+    }
+
     GstDetermination determine(CompanyGstRegistration registration, CustomerTaxProfile profile, LocalDate date,
                                String sacOverride, BigDecimal invoiceValue) {
         List<String> notes = new ArrayList<>();
