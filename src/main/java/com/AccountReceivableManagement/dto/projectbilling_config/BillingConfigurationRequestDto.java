@@ -41,7 +41,7 @@ public class BillingConfigurationRequestDto {
 
     private UUID billingFrequencyId;
 
-    @NotNull(message = "Tax Region is required.")
+    /** Optional: when omitted the configuration keeps its region, else gets ar.billing.default-tax-region-code. */
     private UUID taxRegionId;
 
     /** Optional project-level SAC (4-8 digits) of an approved SAC in the tax master. */
