@@ -38,6 +38,39 @@ public interface InvoiceRepository extends JpaRepository<Invoice, UUID> {
     boolean existsByEmailIgnoreCase(String email);
 
     /**
+     * The billing configurations, among those given, that already have an
+     * invoice in one of {@code statuses}.
+     *
+     * <p>An invoice does not store its configuration: it points at the billing
+     * occurrence ({@code billingScheduleId}) or, for Time &amp; Material, at the
+     * billing snapshot ({@code billingSnapshotId}) it was raised from, and each
+     * of those carries the configuration. Both paths have to be asked, and JPQL
+     * has no UNION, so there is one query per path and the caller merges the two
+     * id sets - see {@link #findConfigurationIdsWithInvoiceFromSnapshots}.</p>
+     *
+     * <p>Returns ids rather than a boolean so one call answers a whole page of
+     * the Billing Setup overview instead of one row of it.</p>
+     */
+    @Query("SELECT DISTINCT s.billingConfiguration.billingConfigurationId "
+            + "FROM Invoice i, BillingSchedule s "
+            + "WHERE i.billingScheduleId = s.billingScheduleId "
+            + "AND i.status IN :statuses "
+            + "AND s.billingConfiguration.billingConfigurationId IN :billingConfigurationIds")
+    List<UUID> findConfigurationIdsWithInvoiceFromOccurrences(
+            @Param("billingConfigurationIds") java.util.Collection<UUID> billingConfigurationIds,
+            @Param("statuses") java.util.Collection<InvoiceStatus> statuses);
+
+    /** The Time &amp; Material half of {@link #findConfigurationIdsWithInvoiceFromOccurrences}. */
+    @Query("SELECT DISTINCT sn.billingConfigurationId "
+            + "FROM Invoice i, BillingSnapshot sn "
+            + "WHERE i.billingSnapshotId = sn.id "
+            + "AND i.status IN :statuses "
+            + "AND sn.billingConfigurationId IN :billingConfigurationIds")
+    List<UUID> findConfigurationIdsWithInvoiceFromSnapshots(
+            @Param("billingConfigurationIds") java.util.Collection<UUID> billingConfigurationIds,
+            @Param("statuses") java.util.Collection<InvoiceStatus> statuses);
+
+    /**
      * Backs {@code GET /api/v1/invoices} - most recently generated first.
      */
     List<Invoice> findAllByOrderByGeneratedAtDesc();

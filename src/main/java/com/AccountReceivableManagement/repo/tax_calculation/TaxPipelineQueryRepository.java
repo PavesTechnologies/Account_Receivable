@@ -39,7 +39,8 @@ public class TaxPipelineQueryRepository {
     private static final Set<BillingPeriodStatus> PIPELINE_PERIOD_STATUSES = EnumSet.of(
             BillingPeriodStatus.SCHEDULED,
             BillingPeriodStatus.TAX_PENDING,
-            BillingPeriodStatus.TAX_CALCULATED);
+            BillingPeriodStatus.TAX_CALCULATED,
+            BillingPeriodStatus.INVOICED);
 
     /** Snapshot states that have reached the tax stage. NOT_ACQUIRED stays out. */
     private static final Set<BillingSnapshotStatus> PIPELINE_SNAPSHOT_STATUSES = EnumSet.of(

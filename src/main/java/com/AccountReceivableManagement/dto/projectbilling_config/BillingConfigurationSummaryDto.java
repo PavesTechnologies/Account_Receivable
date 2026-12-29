@@ -65,4 +65,49 @@ public class BillingConfigurationSummaryDto {
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;
+
+    /**
+     * True when an invoice raised from this configuration has already been sent
+     * to the client, which closes the configuration to manual deactivation -
+     * see {@code BillingConfigurationServiceImpl.deactivateBillingConfiguration}.
+     *
+     * <p>It is here so the overview can disable the Deactivate action instead of
+     * offering it and failing the call. It is filled in by the service, not by
+     * the projection below: an invoice reaches its configuration only through
+     * the occurrence or the Time &amp; Material snapshot it was raised from, and
+     * that is two more queries - run once for the whole page rather than once
+     * per row.</p>
+     */
+    private Boolean invoiceSentToClient;
+
+    /**
+     * The shape the overview's JPQL constructor expression builds.
+     *
+     * <p>Spelled out because {@link lombok.AllArgsConstructor} now also covers
+     * {@link #invoiceSentToClient}, which no query can project; JPQL needs a
+     * constructor of exactly the columns it selects.</p>
+     */
+    public BillingConfigurationSummaryDto(
+            UUID billingConfigurationId,
+            UUID clientId,
+            String clientName,
+            Long projectId,
+            String projectName,
+            String projectCode,
+            UUID billingTypeId,
+            String billingTypeName,
+            String billingFrequencyName,
+            ApprovalStatus approvalStatus,
+            BillingConfigurationStatus billingStatus,
+            Boolean expenseBillingEligible,
+            BillingContext billingContext,
+            String productName,
+            LocalDateTime createdAt,
+            LocalDateTime updatedAt) {
+
+        this(billingConfigurationId, clientId, clientName, projectId, projectName,
+                projectCode, billingTypeId, billingTypeName, billingFrequencyName,
+                approvalStatus, billingStatus, expenseBillingEligible, billingContext,
+                productName, createdAt, updatedAt, Boolean.FALSE);
+    }
 }

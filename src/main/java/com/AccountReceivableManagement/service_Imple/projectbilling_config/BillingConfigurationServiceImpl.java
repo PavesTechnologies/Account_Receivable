@@ -70,6 +70,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
     private final com.AccountReceivableManagement.repo.projectbilling_config.BillingConfigurationSnapshotRepository snapshotRepository;
     private final com.AccountReceivableManagement.repo.billing_data_acquisition.BillingAcquisitionRepository billingAcquisitionRepository;
     private final com.AccountReceivableManagement.repo.automatic_billing.AutomaticBillingRunRepository automaticBillingRunRepository;
+    private final com.AccountReceivableManagement.repo.invoice_generation.InvoiceRepository invoiceRepository;
 
     /**
      * Keeps the Billing Snapshots of a configuration in step with its Effective From / Effective To:
@@ -1483,6 +1484,19 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                         filter,
                         org.springframework.data.domain.PageRequest.of(page, size));
 
+        /*
+         * Mark the rows the Deactivate action is closed for, so the table can
+         * disable it rather than offer a call that deactivateBillingConfiguration
+         * will refuse. Two queries for the whole page, not two per row.
+         */
+        java.util.Set<UUID> alreadyInvoiced = findConfigurationIdsWithInvoiceSentToClient(
+                result.getContent().stream()
+                        .map(BillingConfigurationSummaryDto::getBillingConfigurationId)
+                        .toList());
+
+        result.getContent().forEach(row -> row.setInvoiceSentToClient(
+                alreadyInvoiced.contains(row.getBillingConfigurationId())));
+
         return com.AccountReceivableManagement.dto.centralizeddto.PagedResponse.of(
                 result, result.getContent());
     }
@@ -1803,6 +1817,25 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         }
 
         /*
+         * A configuration that has already billed the client is closed to
+         * manual deactivation.
+         *
+         * Once an invoice has been sent, the client holds a document that
+         * names this configuration's project, period and amount, and the
+         * receivable, reminders and follow-ups downstream all hang off it.
+         * Deactivating would switch off the occurrences that invoice is
+         * reconciled against and hide the configuration from the queues
+         * finance works, while the client's obligation stands - so the answer
+         * has to be no, not a warning.
+         */
+        if (hasInvoiceSentToClient(billingConfigurationId)) {
+
+            throw new ValidationException(
+                    "This billing configuration cannot be deactivated: an invoice "
+                            + "raised from it has already been sent to the client.");
+        }
+
+        /*
          * Manual deactivation.
          *
          * This flag is important because the scheduler must NOT
@@ -1843,6 +1876,55 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
 
         log.info("Deactivated {} billing occurrences for configuration {}", 
                 occurrencesToDeactivate.size(), billingConfigurationId);
+    }
+
+    /**
+     * Invoice states that mean the client has the document in hand.
+     *
+     * <p>Only {@code SENT}. An invoice that is merely GENERATED, awaiting
+     * approval, approved or READY_TO_SEND has never left the building: it can
+     * still be corrected or rejected, so it must not freeze the configuration
+     * it came from. {@code SENT} is set in the same transaction that records
+     * the delivery, so it is the one state that cannot be walked back.</p>
+     */
+    private static final java.util.Set<com.AccountReceivableManagement.entity_enums.invoice_generation.InvoiceStatus>
+            CLIENT_DELIVERED_INVOICE_STATUSES = java.util.EnumSet.of(
+                    com.AccountReceivableManagement.entity_enums.invoice_generation.InvoiceStatus.SENT);
+
+    /**
+     * Whether any invoice raised from this configuration has reached the client.
+     *
+     * @see #findConfigurationIdsWithInvoiceSentToClient(java.util.Collection)
+     */
+    private boolean hasInvoiceSentToClient(UUID billingConfigurationId) {
+        return !findConfigurationIdsWithInvoiceSentToClient(
+                java.util.List.of(billingConfigurationId)).isEmpty();
+    }
+
+    /**
+     * Which of {@code billingConfigurationIds} have an invoice the client has
+     * been sent.
+     *
+     * <p>Two queries whatever the number of ids - one for invoices raised from
+     * billing occurrences, one for those raised from Time &amp; Material
+     * snapshots - so a page of the overview costs the same as a single
+     * deactivation check.</p>
+     */
+    private java.util.Set<UUID> findConfigurationIdsWithInvoiceSentToClient(
+            java.util.Collection<UUID> billingConfigurationIds) {
+
+        if (billingConfigurationIds == null || billingConfigurationIds.isEmpty()) {
+            return java.util.Set.of();
+        }
+
+        java.util.Set<UUID> blocked = new java.util.HashSet<>(
+                invoiceRepository.findConfigurationIdsWithInvoiceFromOccurrences(
+                        billingConfigurationIds, CLIENT_DELIVERED_INVOICE_STATUSES));
+
+        blocked.addAll(invoiceRepository.findConfigurationIdsWithInvoiceFromSnapshots(
+                billingConfigurationIds, CLIENT_DELIVERED_INVOICE_STATUSES));
+
+        return blocked;
     }
 
     @Transactional

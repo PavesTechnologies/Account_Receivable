@@ -75,6 +75,7 @@ class BillingConfigurationServiceImplTest {
     @Mock private BillingAcquisitionRepository billingAcquisitionRepository;
     @Mock private FinancialActionAuthorizer financialActionAuthorizer;
     @Mock private AutomaticBillingRunRepository automaticBillingRunRepository;
+    @Mock private com.AccountReceivableManagement.repo.invoice_generation.InvoiceRepository invoiceRepository;
     @Mock private com.AccountReceivableManagement.service_Imple.billing_data_acquisition
             .BillingConfigurationSnapshotResyncService snapshotResyncService;
 
@@ -115,6 +116,7 @@ class BillingConfigurationServiceImplTest {
                 snapshotRepository,
                 billingAcquisitionRepository,
                 automaticBillingRunRepository,
+                invoiceRepository,
                 snapshotResyncService);
 
         configurationId = UUID.randomUUID();
@@ -513,6 +515,68 @@ class BillingConfigurationServiceImplTest {
     }
 
     // =========================================================
+    // Deactivation: a configuration the client has been invoiced from is closed
+    // =========================================================
+
+    /** APPROVED + ACTIVE, the only state manual deactivation is offered from. */
+    private BillingConfiguration activeConfiguration() {
+        return BillingConfiguration.builder()
+                .billingConfigurationId(configurationId)
+                .approvalStatus(ApprovalStatus.APPROVED)
+                .billingStatus(com.AccountReceivableManagement.entity_enums
+                        .projectbilling_config.BillingConfigurationStatus.ACTIVE)
+                .build();
+    }
+
+    @Test
+    void deactivate_invoiceFromAnOccurrenceAlreadySentToTheClient_isRefused() {
+        BillingConfiguration configuration = activeConfiguration();
+        when(billingConfigurationRepository.findById(configurationId))
+                .thenReturn(Optional.of(configuration));
+        when(invoiceRepository.findConfigurationIdsWithInvoiceFromOccurrences(
+                List.of(configurationId),
+                java.util.EnumSet.of(com.AccountReceivableManagement.entity_enums
+                        .invoice_generation.InvoiceStatus.SENT)))
+                .thenReturn(List.of(configurationId));
+
+        assertThatThrownBy(() -> service.deactivateBillingConfiguration(configurationId))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("already been sent to the client");
+
+        assertThat(configuration.getBillingStatus()).isEqualTo(
+                com.AccountReceivableManagement.entity_enums
+                        .projectbilling_config.BillingConfigurationStatus.ACTIVE);
+        verify(billingConfigurationRepository, never()).save(any());
+        verify(billingScheduleRepository, never()).save(any());
+    }
+
+    /**
+     * Time &amp; Material invoices hang off a Billing Snapshot, not an occurrence,
+     * so they reach the configuration by the other path - and have to block it
+     * just the same.
+     */
+    @Test
+    void deactivate_invoiceFromATimeAndMaterialSnapshotAlreadySent_isRefused() {
+        when(billingConfigurationRepository.findById(configurationId))
+                .thenReturn(Optional.of(activeConfiguration()));
+        when(invoiceRepository.findConfigurationIdsWithInvoiceFromOccurrences(
+                List.of(configurationId),
+                java.util.EnumSet.of(com.AccountReceivableManagement.entity_enums
+                        .invoice_generation.InvoiceStatus.SENT)))
+                .thenReturn(List.of());
+        when(invoiceRepository.findConfigurationIdsWithInvoiceFromSnapshots(
+                List.of(configurationId),
+                java.util.EnumSet.of(com.AccountReceivableManagement.entity_enums
+                        .invoice_generation.InvoiceStatus.SENT)))
+                .thenReturn(List.of(configurationId));
+
+        assertThatThrownBy(() -> service.deactivateBillingConfiguration(configurationId))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("already been sent to the client");
+
+        verify(billingConfigurationRepository, never()).save(any());
+    }
+
     // SUBMIT / APPROVE - billing terms must exist (no silent zero-occurrence approval)
     // =========================================================
 
@@ -652,6 +716,70 @@ class BillingConfigurationServiceImplTest {
                 .hasMessageContaining("fixed price details");
 
         verify(billingConfigurationRepository, never()).save(any());
+    }
+
+    /**
+     * An invoice that exists but has not been delivered - GENERATED, awaiting
+     * approval, REJECTED, READY_TO_SEND - is not a reason to freeze the
+     * configuration: the queries ask for SENT only, so no id comes back and the
+     * deactivation goes through as before.
+     */
+    @Test
+    void deactivate_noInvoiceSentToTheClient_stillDeactivates() {
+        BillingConfiguration configuration = activeConfiguration();
+        when(billingConfigurationRepository.findById(configurationId))
+                .thenReturn(Optional.of(configuration));
+        when(invoiceRepository.findConfigurationIdsWithInvoiceFromOccurrences(
+                any(), any()))
+                .thenReturn(List.of());
+        when(invoiceRepository.findConfigurationIdsWithInvoiceFromSnapshots(
+                any(), any()))
+                .thenReturn(List.of());
+        when(billingScheduleRepository
+                .findByBillingConfigurationAndIsActiveTrueOrderByPeriodNumberAsc(configuration))
+                .thenReturn(List.of());
+
+        service.deactivateBillingConfiguration(configurationId);
+
+        assertThat(configuration.getBillingStatus()).isEqualTo(
+                com.AccountReceivableManagement.entity_enums
+                        .projectbilling_config.BillingConfigurationStatus.INACTIVE);
+        assertThat(configuration.getManuallyDeactivated()).isTrue();
+        verify(billingConfigurationRepository, times(1)).save(configuration);
+    }
+
+    /**
+     * The overview marks the rows whose Deactivate action is closed, so the
+     * table can disable it instead of offering a call that would be refused.
+     */
+    @Test
+    void overview_marksTheRowsAnInvoiceHasAlreadyBeenSentFrom() {
+        UUID invoicedId = UUID.randomUUID();
+        UUID untouchedId = UUID.randomUUID();
+        var invoicedRow = com.AccountReceivableManagement.dto.projectbilling_config
+                .BillingConfigurationSummaryDto.builder()
+                .billingConfigurationId(invoicedId)
+                .build();
+        var untouchedRow = com.AccountReceivableManagement.dto.projectbilling_config
+                .BillingConfigurationSummaryDto.builder()
+                .billingConfigurationId(untouchedId)
+                .build();
+        when(billingConfigurationOverviewQueryRepository.findOverviewPage(any(), any()))
+                .thenReturn(new org.springframework.data.domain.PageImpl<>(
+                        List.of(invoicedRow, untouchedRow)));
+        when(invoiceRepository.findConfigurationIdsWithInvoiceFromOccurrences(any(), any()))
+                .thenReturn(List.of(invoicedId));
+        when(invoiceRepository.findConfigurationIdsWithInvoiceFromSnapshots(any(), any()))
+                .thenReturn(List.of());
+
+        var page = service.getBillingConfigurationOverview(
+                com.AccountReceivableManagement.dto.projectbilling_config
+                        .BillingConfigurationOverviewFilter.builder().build(), 0, 10);
+
+        assertThat(page.getContent())
+                .extracting(com.AccountReceivableManagement.dto.projectbilling_config
+                        .BillingConfigurationSummaryDto::getInvoiceSentToClient)
+                .containsExactly(true, false);
     }
 
     @Test
