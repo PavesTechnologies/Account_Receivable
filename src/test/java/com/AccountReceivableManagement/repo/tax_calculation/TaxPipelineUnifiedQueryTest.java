@@ -245,11 +245,34 @@ class TaxPipelineUnifiedQueryTest {
     @Test
     void inactiveAndOutOfPipelineRecordsStayOut() {
         occurrence(BillingPeriodStatus.SCHEDULED, false, false);
-        occurrence(BillingPeriodStatus.INVOICED, true, false);
+        occurrence(BillingPeriodStatus.CANCELLED, true, false);
+        occurrence(BillingPeriodStatus.PENDING, true, false);
         snapshot("Still Acquiring", BillingSnapshotStatus.IN_PROGRESS);
         snapshot("Called Off", BillingSnapshotStatus.CANCELLED);
 
         assertThat(repository.findPipelineRows()).isEmpty();
+    }
+
+    /**
+     * Invoicing an occurrence sets both {@code periodStatus = INVOICED} and
+     * {@code isInvoiced}, the way {@code InvoiceServiceImpl} does. The row has
+     * to survive that: it is what fills the workspace's Invoiced tab, and
+     * dropping it would also take its amount out of the stage totals.
+     */
+    @Test
+    void invoicedOccurrenceStaysInThePipelineAtTheInvoicedStage() {
+        BillingSchedule invoiced = occurrence(BillingPeriodStatus.TAX_CALCULATED, true, false);
+        invoiceFor(invoiced, taxCalculationFor(invoiced));
+        invoiced.setPeriodStatus(BillingPeriodStatus.INVOICED);
+        invoiced.setIsInvoiced(true);
+        em.flush();
+        em.clear();
+
+        List<TaxPipelineRowDto> rows = repository.findPipelineRows();
+
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).getStage()).isEqualTo(TaxPipelineRowDto.STAGE_INVOICED);
+        assertThat(rows.get(0).getInvoiceNumber()).isNotBlank();
     }
 
     @Test
