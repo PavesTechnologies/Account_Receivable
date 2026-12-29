@@ -577,6 +577,147 @@ class BillingConfigurationServiceImplTest {
         verify(billingConfigurationRepository, never()).save(any());
     }
 
+    // SUBMIT / APPROVE - billing terms must exist (no silent zero-occurrence approval)
+    // =========================================================
+
+    private BillingConfiguration configurationOfType(String billingTypeName, ApprovalStatus status) {
+        return BillingConfiguration.builder()
+                .billingConfigurationId(configurationId)
+                .billingType(BillingTypeMaster.builder().billingTypeId(UUID.randomUUID())
+                        .billingTypeName(billingTypeName).build())
+                .approvalStatus(status)
+                .billingStatus(com.AccountReceivableManagement.entity_enums.projectbilling_config.BillingConfigurationStatus.INACTIVE)
+                .effectiveFrom(LocalDate.now().minusDays(1))
+                .effectiveTo(LocalDate.now().plusMonths(6))
+                .taxRegion(TELANGANA)
+                .build();
+    }
+
+    private static final com.AccountReceivableManagement.entity.projectbilling_config.TaxRegionMaster TELANGANA =
+            com.AccountReceivableManagement.entity.projectbilling_config.TaxRegionMaster.builder()
+                    .taxRegionId(UUID.randomUUID()).taxRegionCode("IN-TS").taxRegionName("Telangana")
+                    .taxRegime("GST").isActive(true).build();
+
+    // =========================================================
+    // TAX REGION - defaulted, not chosen
+    // =========================================================
+
+    @Test
+    void submitForApproval_withoutTaxRegion_getsTheConfiguredDefault() {
+        BillingConfiguration configuration = configurationOfType("Recurring", ApprovalStatus.DRAFT);
+        configuration.setTaxRegion(null);
+        service.setDefaultTaxRegionCode("IN-TS");
+        when(billingConfigurationRepository.findById(configurationId)).thenReturn(Optional.of(configuration));
+        when(billingRecurringConfigurationRepository.existsByBillingConfigurationAndIsActiveTrue(configuration))
+                .thenReturn(true);
+        when(taxRegionRepository.findByTaxRegionCodeIgnoreCase("IN-TS")).thenReturn(Optional.of(TELANGANA));
+        when(billingConfigurationRepository.save(any(BillingConfiguration.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        service.submitForApproval(configurationId);
+
+        assertThat(configuration.getTaxRegion()).isSameAs(TELANGANA);
+        assertThat(configuration.getApprovalStatus()).isEqualTo(ApprovalStatus.PENDING_APPROVAL);
+    }
+
+    @Test
+    void submitForApproval_withoutTaxRegionAndWithoutDefault_isRefused() {
+        BillingConfiguration configuration = configurationOfType("Recurring", ApprovalStatus.DRAFT);
+        configuration.setTaxRegion(null);
+        when(billingConfigurationRepository.findById(configurationId)).thenReturn(Optional.of(configuration));
+        when(billingRecurringConfigurationRepository.existsByBillingConfigurationAndIsActiveTrue(configuration))
+                .thenReturn(true);
+
+        assertThatThrownBy(() -> service.submitForApproval(configurationId))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("Tax Region is required")
+                .hasMessageContaining("no default tax region is configured");
+
+        assertThat(configuration.getApprovalStatus()).isEqualTo(ApprovalStatus.DRAFT);
+        verify(billingConfigurationRepository, never()).save(any());
+    }
+
+    @Test
+    void submitForApproval_defaultTaxRegionInactive_isRefusedNamingIt() {
+        BillingConfiguration configuration = configurationOfType("Recurring", ApprovalStatus.DRAFT);
+        configuration.setTaxRegion(null);
+        service.setDefaultTaxRegionCode("IN-TS");
+        com.AccountReceivableManagement.entity.projectbilling_config.TaxRegionMaster inactive =
+                com.AccountReceivableManagement.entity.projectbilling_config.TaxRegionMaster.builder()
+                        .taxRegionId(UUID.randomUUID()).taxRegionCode("IN-TS").isActive(false).build();
+        when(billingConfigurationRepository.findById(configurationId)).thenReturn(Optional.of(configuration));
+        when(billingRecurringConfigurationRepository.existsByBillingConfigurationAndIsActiveTrue(configuration))
+                .thenReturn(true);
+        when(taxRegionRepository.findByTaxRegionCodeIgnoreCase("IN-TS")).thenReturn(Optional.of(inactive));
+
+        assertThatThrownBy(() -> service.submitForApproval(configurationId))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("default tax region IN-TS does not exist or is inactive");
+    }
+
+    @Test
+    void submitForApproval_keepsAnExplicitlyChosenTaxRegion() {
+        BillingConfiguration configuration = configurationOfType("Recurring", ApprovalStatus.DRAFT);
+        service.setDefaultTaxRegionCode("IN-29");
+        when(billingConfigurationRepository.findById(configurationId)).thenReturn(Optional.of(configuration));
+        when(billingRecurringConfigurationRepository.existsByBillingConfigurationAndIsActiveTrue(configuration))
+                .thenReturn(true);
+        when(billingConfigurationRepository.save(any(BillingConfiguration.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        service.submitForApproval(configurationId);
+
+        assertThat(configuration.getTaxRegion()).isSameAs(TELANGANA);
+        verify(taxRegionRepository, never()).findByTaxRegionCodeIgnoreCase(any());
+    }
+
+    @Test
+    void submitForApproval_recurringWithoutRecurringTerm_isRefusedAndStaysDraft() {
+        BillingConfiguration configuration = configurationOfType("Recurring", ApprovalStatus.DRAFT);
+        when(billingConfigurationRepository.findById(configurationId)).thenReturn(Optional.of(configuration));
+        when(billingRecurringConfigurationRepository.existsByBillingConfigurationAndIsActiveTrue(configuration))
+                .thenReturn(false);
+
+        assertThatThrownBy(() -> service.submitForApproval(configurationId))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("cannot be submitted for approval")
+                .hasMessageContaining("recurring details");
+
+        assertThat(configuration.getApprovalStatus()).isEqualTo(ApprovalStatus.DRAFT);
+        verify(billingConfigurationRepository, never()).save(any());
+    }
+
+    @Test
+    void submitForApproval_recurringWithTerm_goesPendingAndRecordsTheSubmitterAsMaker() throws Exception {
+        BillingConfiguration configuration = configurationOfType("Recurring", ApprovalStatus.DRAFT);
+        when(billingConfigurationRepository.findById(configurationId)).thenReturn(Optional.of(configuration));
+        when(billingRecurringConfigurationRepository.existsByBillingConfigurationAndIsActiveTrue(configuration))
+                .thenReturn(true);
+        when(billingConfigurationRepository.save(any(BillingConfiguration.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        try (AutoCloseable ignored = com.AccountReceivableManagement.security.ActorContextTestSupport.actingAs(7L)) {
+            service.submitForApproval(configurationId);
+        }
+
+        assertThat(configuration.getApprovalStatus()).isEqualTo(ApprovalStatus.PENDING_APPROVAL);
+        assertThat(configuration.getSubmittedByUserId()).isEqualTo(7L);
+    }
+
+    @Test
+    void submitForApproval_fixedPriceWithoutFixedPriceDetails_isRefused() {
+        BillingConfiguration configuration = configurationOfType("Fixed Price", ApprovalStatus.DRAFT);
+        when(billingConfigurationRepository.findById(configurationId)).thenReturn(Optional.of(configuration));
+        when(billingFixedPriceRepository.findByBillingConfigurationAndIsActiveTrue(configuration))
+                .thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> service.submitForApproval(configurationId))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("fixed price details");
+
+        verify(billingConfigurationRepository, never()).save(any());
+    }
+
     /**
      * An invoice that exists but has not been delivered - GENERATED, awaiting
      * approval, REJECTED, READY_TO_SEND - is not a reason to freeze the
@@ -639,5 +780,56 @@ class BillingConfigurationServiceImplTest {
                 .extracting(com.AccountReceivableManagement.dto.projectbilling_config
                         .BillingConfigurationSummaryDto::getInvoiceSentToClient)
                 .containsExactly(true, false);
+    }
+
+    @Test
+    void submitForApproval_milestonePlanWithoutPaymentEntries_isRefused() {
+        BillingConfiguration configuration = configurationOfType("Milestone Plan", ApprovalStatus.DRAFT);
+        com.AccountReceivableManagement.entity.projectbilling_config.BillingMilestonePlan plan =
+                com.AccountReceivableManagement.entity.projectbilling_config.BillingMilestonePlan.builder()
+                        .milestonePlanId(UUID.randomUUID()).billingConfiguration(configuration).isActive(true).build();
+        when(billingConfigurationRepository.findById(configurationId)).thenReturn(Optional.of(configuration));
+        when(billingMilestonePlanRepository.findByBillingConfigurationAndIsActiveTrue(configuration))
+                .thenReturn(Optional.of(plan));
+        when(billingPaymentEntryRepository.findByMilestonePlanAndIsActiveTrueOrderBySequenceAsc(plan))
+                .thenReturn(List.of());
+
+        assertThatThrownBy(() -> service.submitForApproval(configurationId))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("at least one payment entry");
+
+        verify(billingConfigurationRepository, never()).save(any());
+    }
+
+    @Test
+    void approve_recurringWithoutRecurringTerm_isRefusedWithoutGeneratingOrApproving() {
+        BillingConfiguration configuration = configurationOfType("Recurring", ApprovalStatus.PENDING_APPROVAL);
+        when(financialActionAuthorizer.requirePermission(FinancialAction.BILLING_CONFIGURATION_APPROVAL))
+                .thenReturn(FINANCE_MANAGER);
+        when(billingConfigurationRepository.findById(configurationId)).thenReturn(Optional.of(configuration));
+        when(billingRecurringConfigurationRepository.existsByBillingConfigurationAndIsActiveTrue(configuration))
+                .thenReturn(false);
+
+        assertThatThrownBy(() -> service.approve(configurationId))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("cannot be approved")
+                .hasMessageContaining("recurring details");
+
+        assertThat(configuration.getApprovalStatus()).isEqualTo(ApprovalStatus.PENDING_APPROVAL);
+        verify(billingConfigurationRepository, never()).save(any());
+        verifyNoInteractions(billingOccurrenceService);
+    }
+
+    @Test
+    void approve_recurringWithTerm_isApprovedAndGeneratesOccurrences() {
+        BillingConfiguration configuration = configurationOfType("Recurring", ApprovalStatus.PENDING_APPROVAL);
+        stubApprovableConfiguration(configuration);
+        when(billingRecurringConfigurationRepository.existsByBillingConfigurationAndIsActiveTrue(configuration))
+                .thenReturn(true);
+
+        service.approve(configurationId);
+
+        assertThat(configuration.getApprovalStatus()).isEqualTo(ApprovalStatus.APPROVED);
+        verify(billingOccurrenceService).reconcileOccurrencesOnConfigurationUpdate(configurationId);
     }
 }
