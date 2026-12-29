@@ -60,14 +60,6 @@ class TaxCalculationServiceImplTest {
     @Mock
     private BillingConfigurationRepository billingConfigurationRepository;
 
-    /**
-     * Real settings, not a mock: the override is plain configuration and each
-     * test sets it explicitly. Default (unset) keeps the jurisdiction compare.
-     */
-    @org.mockito.Spy
-    private com.AccountReceivableManagement.config.properties.TaxCalculationProperties taxProperties =
-            new com.AccountReceivableManagement.config.properties.TaxCalculationProperties();
-
     @InjectMocks
     private TaxCalculationServiceImpl taxCalculationService;
 
@@ -87,22 +79,22 @@ class TaxCalculationServiceImplTest {
 
         cgstType = TaxTypeMaster.builder()
                 .taxTypeId(UUID.randomUUID())
-                .taxTypeCode("CGST")
-                .taxTypeName("Central GST")
+                .taxTypeCode("STATE_TAX")
+                .taxTypeName("State Tax")
                 .isActive(true)
                 .build();
 
         sgstType = TaxTypeMaster.builder()
                 .taxTypeId(UUID.randomUUID())
-                .taxTypeCode("SGST")
-                .taxTypeName("State GST")
+                .taxTypeCode("LOCAL_TAX")
+                .taxTypeName("Local Tax")
                 .isActive(true)
                 .build();
 
         igstType = TaxTypeMaster.builder()
                 .taxTypeId(UUID.randomUUID())
-                .taxTypeCode("IGST")
-                .taxTypeName("Integrated GST")
+                .taxTypeCode("INTERSTATE_TAX")
+                .taxTypeName("Interstate Tax")
                 .isActive(true)
                 .build();
     }
@@ -148,7 +140,7 @@ class TaxCalculationServiceImplTest {
     private TaxConfiguration configurationOf(TaxConfigurationComponent... components) {
         TaxConfiguration configuration = TaxConfiguration.builder()
                 .taxConfigurationId(UUID.randomUUID())
-                .taxRegime("GST")
+                .taxRegime("SALES_TAX")
                 .effectiveFrom(LocalDate.of(2026, 4, 1))
                 .isActive(true)
                 .components(new ArrayList<>(List.of(components)))
@@ -203,11 +195,11 @@ class TaxCalculationServiceImplTest {
         assertThat(response.getComponents()).hasSize(2);
         assertThat(response.getComponents())
                 .anySatisfy(c -> {
-                    assertThat(c.getTaxTypeCode()).isEqualTo("CGST");
+                    assertThat(c.getTaxTypeCode()).isEqualTo("STATE_TAX");
                     assertThat(c.getTaxAmount()).isEqualByComparingTo("15120.00");
                 })
                 .anySatisfy(c -> {
-                    assertThat(c.getTaxTypeCode()).isEqualTo("SGST");
+                    assertThat(c.getTaxTypeCode()).isEqualTo("LOCAL_TAX");
                     assertThat(c.getTaxAmount()).isEqualByComparingTo("15120.00");
                 });
         assertThat(response.getTotalTaxAmount()).isEqualByComparingTo("30240.00");
@@ -250,7 +242,7 @@ class TaxCalculationServiceImplTest {
         TaxCalculationResponseDto response = taxCalculationService.calculateTax(snapshotId);
 
         assertThat(response.getComponents()).hasSize(1);
-        assertThat(response.getComponents().get(0).getTaxTypeCode()).isEqualTo("IGST");
+        assertThat(response.getComponents().get(0).getTaxTypeCode()).isEqualTo("INTERSTATE_TAX");
         assertThat(response.getComponents().get(0).getTaxAmount()).isEqualByComparingTo("30240.00");
         assertThat(response.getTotalTaxAmount()).isEqualByComparingTo("30240.00");
         assertThat(response.getGrandTotal()).isEqualByComparingTo("198240.00");
@@ -499,7 +491,7 @@ class TaxCalculationServiceImplTest {
         TaxCalculationResponseDto response = taxCalculationService.calculateTax(snapshotId);
 
         assertThat(response.getComponents()).hasSize(1);
-        assertThat(response.getComponents().get(0).getTaxTypeCode()).isEqualTo("CGST");
+        assertThat(response.getComponents().get(0).getTaxTypeCode()).isEqualTo("STATE_TAX");
         assertThat(response.getTotalTaxAmount()).isEqualByComparingTo("15120.00");
     }
 
@@ -646,7 +638,7 @@ class TaxCalculationServiceImplTest {
         TaxCalculationResponseDto response = taxCalculationService.calculateTax(snapshotId);
 
         assertThat(response.getComponents()).singleElement().satisfies(component -> {
-            assertThat(component.getTaxTypeCode()).isEqualTo("IGST");
+            assertThat(component.getTaxTypeCode()).isEqualTo("INTERSTATE_TAX");
             assertThat(component.getTaxAmount()).isEqualByComparingTo("0");
         });
         assertThat(response.getTotalTaxAmount()).isEqualByComparingTo("0");
@@ -679,7 +671,7 @@ class TaxCalculationServiceImplTest {
 
         assertThat(response.getComponents())
                 .extracting("taxTypeCode")
-                .containsExactlyInAnyOrder("CGST", "SGST");
+                .containsExactlyInAnyOrder("STATE_TAX", "LOCAL_TAX");
         assertThat(response.getTotalTaxAmount()).isEqualByComparingTo("30240.00");
     }
 
@@ -709,18 +701,13 @@ class TaxCalculationServiceImplTest {
 
         assertThat(response.getComponents())
                 .extracting("taxTypeCode")
-                .containsExactly("IGST");
+                .containsExactly("INTERSTATE_TAX");
         assertThat(response.getTotalTaxAmount()).isEqualByComparingTo("30240.00");
     }
 
-    // CASE 16 — TEMPORARY: ar.tax.applicability-override forces IGST on a
-    // same-jurisdiction transaction, because a country-only destination cannot
-    // establish the state relationship CGST/SGST asserts. Delete with the property.
+    // CASE 16 — Identical country-level jurisdictions compare as the same jurisdiction (non-GST regimes).
     @Test
-    void calculateTax_applicabilityOverriddenToDifferentJurisdiction_appliesIgstOnSameJurisdiction() {
-        taxProperties.setApplicabilityOverride(TaxApplicabilityType.DIFFERENT_JURISDICTION);
-
-        // Identical source and destination: without the override this is CASE 14 (CGST + SGST).
+    void calculateTax_identicalJurisdictions_compareAsSameJurisdiction() {
         BillingSnapshot snapshot = readySnapshot(new BigDecimal("168000.00"), "IN", "IN");
 
         TaxConfiguration configuration = configurationOf(
@@ -744,40 +731,7 @@ class TaxCalculationServiceImplTest {
 
         assertThat(response.getComponents())
                 .extracting("taxTypeCode")
-                .containsExactly("IGST");
-        // The total is unchanged by the override: 18% either way, only the split differs.
-        assertThat(response.getTotalTaxAmount()).isEqualByComparingTo("30240.00");
-    }
-
-    // CASE 17 — The override is off by default, so jurisdictions are still compared.
-    @Test
-    void calculateTax_noApplicabilityOverride_stillComparesJurisdictions() {
-        assertThat(taxProperties.getApplicabilityOverride()).isNull();
-
-        BillingSnapshot snapshot = readySnapshot(new BigDecimal("168000.00"), "IN", "IN");
-
-        TaxConfiguration configuration = configurationOf(
-                componentOf(cgstType, "9.0000", TaxApplicabilityType.SAME_JURISDICTION, true),
-                componentOf(sgstType, "9.0000", TaxApplicabilityType.SAME_JURISDICTION, true),
-                componentOf(igstType, "18.0000", TaxApplicabilityType.DIFFERENT_JURISDICTION, true)
-        );
-
-        when(billingSnapshotRepository.findById(snapshotId)).thenReturn(Optional.of(snapshot));
-        when(taxCalculationRepository.existsByBillingSnapshotId(snapshotId)).thenReturn(false);
-        when(taxConfigurationRepository.findApplicableConfigurations(taxRegionId, billingPeriodStart))
-                .thenReturn(List.of(configuration));
-        when(taxCalculationRepository.save(any(TaxCalculation.class)))
-                .thenAnswer(invocation -> invocation.getArgument(0));
-        when(billingSnapshotRepository.save(any(BillingSnapshot.class)))
-                .thenAnswer(invocation -> invocation.getArgument(0));
-        when(billingConfigurationRepository.findById(any()))
-                .thenReturn(Optional.of(snapshotBillingConfiguration()));
-
-        TaxCalculationResponseDto response = taxCalculationService.calculateTax(snapshotId);
-
-        assertThat(response.getComponents())
-                .extracting("taxTypeCode")
-                .containsExactlyInAnyOrder("CGST", "SGST");
+                .containsExactlyInAnyOrder("STATE_TAX", "LOCAL_TAX");
     }
 
     // GET — existing calculation retrieved.

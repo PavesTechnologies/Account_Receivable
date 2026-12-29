@@ -34,4 +34,12 @@ public class BillingAcquisitionResultDto {
      * Billing Snapshot already claims them (incremental acquisition only).
      */
     private int alreadyClaimedTimesheetCount;
+
+    /**
+     * Those same timesheets, each with the snapshot that claims it and that snapshot's invoice if any -
+     * so a caller can say which day is held by what, and whether the claim can still be released, rather
+     * than only how many were left out.
+     */
+    @Builder.Default
+    private List<BilledTimesheetDto> alreadyBilledTimesheets = new ArrayList<>();
 }

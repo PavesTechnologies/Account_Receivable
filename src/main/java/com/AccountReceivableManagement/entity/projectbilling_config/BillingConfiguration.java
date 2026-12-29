@@ -99,6 +99,13 @@ public class BillingConfiguration {
     )
     private TaxRegionMaster taxRegion;
 
+    /**
+     * Project-level SAC selected at billing setup (GST/TDS compliance). Optional: when empty, GST determination falls
+     * back to the customer tax profile's default SAC, then the company GST registration's default SAC.
+     */
+    @Column(name = "sac_code", length = 10)
+    private String sacCode;
+
     @Column(name = "contract_value", precision = 19, scale = 2)
     private BigDecimal contractValue;
 
@@ -110,6 +117,16 @@ public class BillingConfiguration {
     private LocalDate effectiveFrom;
 
     private LocalDate effectiveTo;
+
+    /**
+     * Set when Effective From / Effective To changed after Billing Snapshots had already been acquired
+     * against this configuration: the snapshots the new window leaves stale were cancelled with the edit,
+     * and the periods of the new window still have to be acquired. Acquisition only runs against an
+     * APPROVED configuration and an edit sends this one back for approval, so the re-acquisition happens
+     * on the next approval, which clears the flag.
+     */
+    @Column(name = "snapshot_resync_pending")
+    private Boolean snapshotResyncPending;
 
     @Column(name = "hourly_rate")
     private BigDecimal hourlyRate;

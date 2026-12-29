@@ -79,6 +79,26 @@ public interface PaymentReminderRepository extends JpaRepository<PaymentReminder
                                  @Param("invoiceId") UUID invoiceId, @Param("fromDate") LocalDate fromDate,
                                  @Param("toDate") LocalDate toDate, Pageable pageable);
 
+    /**
+     * Calendar summary: reminders scheduled between {@code fromDate} and {@code toDate} (both inclusive), counted
+     * once each by persisted status. Rows: [status, count].
+     */
+    @Query("SELECT r.status, COUNT(r) FROM PaymentReminder r WHERE r.scheduledDate >= :fromDate "
+            + "AND r.scheduledDate <= :toDate AND (:clientId IS NULL OR r.clientId = :clientId) GROUP BY r.status")
+    List<Object[]> countByStatusScheduledBetween(@Param("fromDate") LocalDate fromDate,
+                                                 @Param("toDate") LocalDate toDate, @Param("clientId") UUID clientId);
+
+    /**
+     * Invoice of every reminder in these states scheduled in the range without an override reason (one entry per
+     * reminder) - the candidates an active commitment holds back.
+     */
+    @Query("SELECT r.invoiceId FROM PaymentReminder r WHERE r.status IN :statuses AND r.scheduledDate >= :fromDate "
+            + "AND r.scheduledDate <= :toDate AND (:clientId IS NULL OR r.clientId = :clientId) "
+            + "AND r.overrideReason IS NULL")
+    List<UUID> findNonOverriddenInvoiceIdsScheduledBetween(@Param("statuses") Collection<ReminderStatus> statuses,
+                                              @Param("fromDate") LocalDate fromDate, @Param("toDate") LocalDate toDate,
+                                              @Param("clientId") UUID clientId);
+
     @Query("SELECT COUNT(r) FROM PaymentReminder r WHERE r.status IN :sent AND r.sentAt >= :since")
     long countSentSince(@Param("sent") Collection<ReminderStatus> sent, @Param("since") LocalDateTime since);
 

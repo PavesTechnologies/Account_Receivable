@@ -1085,6 +1085,9 @@ public class BillingMilestonePlanServiceImpl implements BillingMilestonePlanServ
             case APPROVED:
                 // APPROVED + ACTIVE → PENDING_APPROVAL + INACTIVE
                 configuration.setApprovalStatus(ApprovalStatus.PENDING_APPROVAL);
+                // The editor sent it for re-approval: they are its maker (maker-checker).
+                configuration.setSubmittedByUserId(
+                        com.AccountReceivableManagement.security.ActorContext.currentUserId());
                 configuration.setBillingStatus(BillingConfigurationStatus.INACTIVE);
                 configuration.setManuallyDeactivated(false);
                 configuration.setRejectionReason(null);

@@ -19,6 +19,7 @@ import com.AccountReceivableManagement.service_interface.projectbilling_config.B
 import com.AccountReceivableManagement.service_interface.projectbilling_config.RecurringBillingService;
 import com.AccountReceivableManagement.entity_enums.common.LockResourceType;
 import com.AccountReceivableManagement.service_interface.concurrency_approval.RecordActionLockService;
+import com.AccountReceivableManagement.security.ActorContext;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -90,14 +91,24 @@ public class RecurringBillingServiceImpl implements RecurringBillingService {
         );
 
         /*
-         * 2. Billing Configuration must be in DRAFT
+         * 2. Billing Configuration must be in DRAFT - unless it has no recurring term at all
          *
-         * Recurring configuration is created while
-         * the parent Billing Configuration is being configured.
+         * Recurring configuration is created while the parent Billing
+         * Configuration is being configured. A configuration that was submitted
+         * or approved without its term (possible before submission and approval
+         * required one) has nothing to bill and no term to edit: its term may be
+         * added now, and the configuration then goes (back) through approval
+         * exactly as after an edit, so approval generates its occurrences.
          */
         log.info("Current approval status of billing configuration: {}", configuration.getApprovalStatus());
-        
-        if (configuration.getApprovalStatus() != ApprovalStatus.DRAFT) {
+
+        boolean hasActiveTerm = billingRecurringRepository
+                .existsByBillingConfigurationAndIsActiveTrue(configuration);
+
+        boolean addingMissingTerm =
+                configuration.getApprovalStatus() != ApprovalStatus.DRAFT && !hasActiveTerm;
+
+        if (configuration.getApprovalStatus() != ApprovalStatus.DRAFT && hasActiveTerm) {
 
             throw new GlobalExceptionHandler.ValidationException(
                     "Recurring billing configuration can only be created while the billing configuration is in Draft. Current status: " + configuration.getApprovalStatus());
@@ -129,8 +140,7 @@ public class RecurringBillingServiceImpl implements RecurringBillingService {
         /*
          * 4. Prevent duplicate active recurring configuration
          */
-        if (billingRecurringRepository
-                .existsByBillingConfigurationAndIsActiveTrue(configuration)) {
+        if (hasActiveTerm) {
 
             throw new GlobalExceptionHandler.ValidationException(
                     "Recurring configuration already exists.");
@@ -246,6 +256,14 @@ public class RecurringBillingServiceImpl implements RecurringBillingService {
          * the actual contracted amount rather than the project budget.
          */
         configuration.setContractValue(contractValue);
+
+        if (addingMissingTerm) {
+            // APPROVED -> PENDING_APPROVAL + INACTIVE, REJECTED -> DRAFT, PENDING_APPROVAL stays: as after an edit.
+            handleApprovalStateTransition(configuration);
+            log.info("Recurring term added to billing configuration {} that had none; it now awaits approval ({}), "
+                    + "which generates its occurrences.", billingConfigurationId, configuration.getApprovalStatus());
+        }
+
         configuration.setUpdatedAt(LocalDateTime.now());
 
         billingConfigurationRepository.save(configuration);
@@ -785,6 +803,7 @@ public class RecurringBillingServiceImpl implements RecurringBillingService {
     }
 
     @Override
+    @Transactional(readOnly = true)
     public RecurringBillingResponseDto get(
             UUID recurringConfigurationId) {
 
@@ -798,6 +817,7 @@ public class RecurringBillingServiceImpl implements RecurringBillingService {
     }
 
     @Override
+    @Transactional(readOnly = true)
     public List<RecurringBillingResponseDto> getByBillingConfiguration(
             UUID billingConfigurationId) {
 
@@ -860,6 +880,14 @@ public class RecurringBillingServiceImpl implements RecurringBillingService {
                         recurring.getContractValue())
                 .contractValueSource(
                         recurring.getContractValueSource())
+                .billingFrequencyId(
+                        recurring.getBillingFrequency() != null
+                                ? recurring.getBillingFrequency().getBillingFrequencyId()
+                                : null)
+                .billingFrequencyName(
+                        recurring.getBillingFrequency() != null
+                                ? recurring.getBillingFrequency().getBillingFrequencyName()
+                                : null)
                 .recurringStartDate(
                         recurring.getRecurringStartDate())
                 .recurringEndDate(
@@ -1070,6 +1098,8 @@ public class RecurringBillingServiceImpl implements RecurringBillingService {
                 // APPROVED + ACTIVE → PENDING_APPROVAL + INACTIVE
                 // This requires re-approval after editing
                 configuration.setApprovalStatus(ApprovalStatus.PENDING_APPROVAL);
+                // The editor sent it for re-approval: they are its maker (maker-checker).
+                configuration.setSubmittedByUserId(ActorContext.currentUserId());
                 configuration.setBillingStatus(BillingConfigurationStatus.INACTIVE);
                 configuration.setManuallyDeactivated(false);
                 configuration.setRejectionReason(null);
@@ -1207,6 +1237,8 @@ public class RecurringBillingServiceImpl implements RecurringBillingService {
          * REJECTED. The original term is left as it is.
          */
         originalConfiguration.setApprovalStatus(ApprovalStatus.PENDING_APPROVAL);
+        // Whoever requested the renewal is its maker (maker-checker).
+        originalConfiguration.setSubmittedByUserId(ActorContext.currentUserId());
         originalConfiguration.setUpdatedAt(LocalDateTime.now());
         billingConfigurationRepository.save(originalConfiguration);
 
@@ -1216,7 +1248,11 @@ public class RecurringBillingServiceImpl implements RecurringBillingService {
         return mapToResponse(saved);
     }
 
+    // Read-only transaction so the persistence context stays open while
+    // mapToResponse walks the lazy billingFrequency / renewalBillingFrequency
+    // associations — without it the mapping hits a detached proxy.
     @Override
+    @Transactional(readOnly = true)
     public List<RecurringBillingResponseDto> getRenewalHistory(
             UUID recurringConfigurationId) {
 

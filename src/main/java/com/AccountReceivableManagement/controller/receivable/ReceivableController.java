@@ -10,11 +10,13 @@ import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 import java.util.UUID;
-import com.AccountReceivableManagement.security.ManagerOnly;
+import com.AccountReceivableManagement.security.AnyFinanceRole;
 
 /**
  * Read-only receivable monitoring for Finance. Receivables are created by
- * invoice dispatch; nothing here writes.
+ * invoice dispatch; nothing here writes. Both finance roles read it: the
+ * Outstanding Receivables screen and the invoice pickers serve maker and
+ * checker alike.
  */
 @RestController
 @RequestMapping("/api/v1/receivables")
@@ -27,7 +29,7 @@ public class ReceivableController {
      * Receivables with a balance owed (outstandingBalance &gt; 0), earliest
      * due first. Zero-balance receivables are excluded but kept.
      */
-    @ManagerOnly
+    @AnyFinanceRole
     @GetMapping("/outstanding")
     public ResponseEntity<ApiResponse<List<ReceivableResponseDto>>> getOutstandingReceivables(
             @RequestParam(required = false) UUID clientId,
@@ -47,7 +49,7 @@ public class ReceivableController {
     /**
      * One receivable in any status, including settled.
      */
-    @ManagerOnly
+    @AnyFinanceRole
     @GetMapping("/{receivableId}")
     public ResponseEntity<ApiResponse<ReceivableResponseDto>> getReceivableById(
             @PathVariable UUID receivableId

@@ -32,6 +32,19 @@ public interface BillingAcquisitionRepository extends JpaRepository<BillingAcqui
 
     Optional<BillingAcquisition> findFirstByBillingConfiguration_BillingConfigurationIdOrderByCreatedAtDesc(UUID billingConfigurationId);
 
+    /**
+     * The configuration's most recent acquisition batches, newest billing period first.
+     *
+     * <p>Bounded because the Billing Data Acquisition console resolves one of these
+     * per listed row: it needs the current period's batch (always the newest, so
+     * always in range) and the most recent batch that produced an invoice. A
+     * configuration billed weekly for years would otherwise load its whole history
+     * to answer a ten-row page.
+     */
+    List<BillingAcquisition>
+    findTop12ByBillingConfiguration_BillingConfigurationIdOrderByBillingPeriodEndDescCreatedAtDesc(
+            UUID billingConfigurationId);
+
     List<BillingAcquisition> findByProjectId(Long projectId);
 
     /** Acquisition records are operational billing history; a configuration they reference must not be deleted. */

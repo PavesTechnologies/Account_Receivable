@@ -133,10 +133,15 @@ public class BillingPeriodAcquisitionServiceImpl implements BillingPeriodAcquisi
 
         // ---- newly eligible source records of the whole range, one read per source system
         List<TimesheetDto> timesheets = null;
+        List<com.AccountReceivableManagement.dto.billing_data_acquisition.BilledTimesheetDto> billedTimesheets =
+                List.of();
         String timesheetSourceError = null;
         try {
-            timesheets = timeAndMaterialBillingStrategy
-                    .fetchTimesheets(projectId, rangeStart, rangeEnd, AcquisitionScope.newBatch()).eligible();
+            TimeAndMaterialBillingStrategy.FetchedTimesheets fetched = timeAndMaterialBillingStrategy
+                    .fetchTimesheets(projectId, rangeStart, rangeEnd, AcquisitionScope.newBatch());
+            timesheets = fetched.eligible();
+            // The other half of the period: approved days a live snapshot already holds, and what holds them.
+            billedTimesheets = fetched.alreadyBilled() == null ? List.of() : fetched.alreadyBilled();
         } catch (RuntimeException ex) {
             timesheetSourceError = "Timesheets could not be read from TMS: " + ex.getMessage();
             log.warn("[BillingPeriodDiscovery] billingConfigurationId={} TMS read failed: {}",
@@ -176,6 +181,15 @@ public class BillingPeriodAcquisitionServiceImpl implements BillingPeriodAcquisi
                 timesheetsByPeriod.computeIfAbsent(key(period), k -> new ArrayList<>()).add(timesheet);
             }
         }
+        Map<String, List<com.AccountReceivableManagement.dto.billing_data_acquisition.BilledTimesheetDto>>
+                billedByPeriod = new HashMap<>();
+        for (var billed : billedTimesheets) {
+            BillingPeriodDto period = periodOf(periods, billed.getWorkDate());
+            if (period != null) {
+                billedByPeriod.computeIfAbsent(key(period), k -> new ArrayList<>()).add(billed);
+            }
+        }
+
         Map<String, List<ExpenseLineDto>> expensesByPeriod = new HashMap<>();
         if (expenses != null) {
             for (ExpenseLineDto expense : expenses) {
@@ -212,7 +226,8 @@ public class BillingPeriodAcquisitionServiceImpl implements BillingPeriodAcquisi
                     timesheets == null ? null : timesheetsByPeriod.getOrDefault(key(period), List.of()),
                     expenses == null ? null : expensesByPeriod.getOrDefault(key(period), List.of()),
                     timesheetSourceError, expenseSourceError,
-                    batchesByPeriod.getOrDefault(key(period), List.of()));
+                    batchesByPeriod.getOrDefault(key(period), List.of()),
+                    billedByPeriod.getOrDefault(key(period), List.of()));
             nonAligned.stream()
                     .filter(batch -> batch.getBillingPeriodStart() != null && batch.getBillingPeriodEnd() != null
                             && !batch.getBillingPeriodStart().isAfter(period.getPeriodEndDate())
@@ -227,9 +242,11 @@ public class BillingPeriodAcquisitionServiceImpl implements BillingPeriodAcquisi
 
     private BillingPeriodAcquisitionDto describePeriod(BillingConfigurationResponseDto configuration,
             BillingPeriodDto period, LocalDate today, List<TimesheetDto> timesheets, List<ExpenseLineDto> expenses,
-            String timesheetSourceError, String expenseSourceError, List<ExistingBillingBatchDto> batches) {
+            String timesheetSourceError, String expenseSourceError, List<ExistingBillingBatchDto> batches,
+            List<com.AccountReceivableManagement.dto.billing_data_acquisition.BilledTimesheetDto> billedTimesheets) {
 
         BillingPeriodAcquisitionDto dto = BillingPeriodAcquisitionDto.builder()
+                .billedTimesheets(new ArrayList<>(billedTimesheets))
                 .periodNumber(period.getPeriodNumber())
                 .billingPeriodStart(period.getPeriodStartDate())
                 .billingPeriodEnd(period.getPeriodEndDate())

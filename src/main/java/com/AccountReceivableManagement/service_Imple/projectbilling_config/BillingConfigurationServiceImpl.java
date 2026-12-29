@@ -18,6 +18,8 @@ import com.AccountReceivableManagement.service_interface.concurrency_approval.Re
 import com.AccountReceivableManagement.service_interface.projectbilling_config.BillingConfigurationService;
 import com.AccountReceivableManagement.service_interface.projectbilling_config.BillingMilestonePlanService;
 import com.AccountReceivableManagement.service_interface.projectbilling_config.BillingPeriodCalculatorService;
+import com.AccountReceivableManagement.util.TmRateCalculator;
+import com.AccountReceivableManagement.util.TmRateCardRules;
 import com.AccountReceivableManagement.global_exception_handler.GlobalExceptionHandler;
 import com.AccountReceivableManagement.global_exception_handler.GlobalExceptionHandler.ResourceNotFoundException;
 import com.AccountReceivableManagement.global_exception_handler.GlobalExceptionHandler.ValidationException;
@@ -41,6 +43,7 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class BillingConfigurationServiceImpl implements BillingConfigurationService {
     private final BillingConfigurationRepository billingConfigurationRepository;
+    private final BillingConfigurationOverviewQueryRepository billingConfigurationOverviewQueryRepository;
     private final ClientRepository clientRepository;
     private final ProjectMasterReferenceRepository projectRepository;
     private final BillingTypeMasterRepository billingTypeRepository;
@@ -67,6 +70,25 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
     private final com.AccountReceivableManagement.repo.projectbilling_config.BillingConfigurationSnapshotRepository snapshotRepository;
     private final com.AccountReceivableManagement.repo.billing_data_acquisition.BillingAcquisitionRepository billingAcquisitionRepository;
     private final com.AccountReceivableManagement.repo.automatic_billing.AutomaticBillingRunRepository automaticBillingRunRepository;
+
+    /**
+     * Keeps the Billing Snapshots of a configuration in step with its Effective From / Effective To:
+     * cancels the ones a changed window leaves stale, and re-acquires the new window's periods on the
+     * approval of that change.
+     */
+    private final com.AccountReceivableManagement.service_Imple.billing_data_acquisition
+            .BillingConfigurationSnapshotResyncService snapshotResyncService;
+
+    /**
+     * Tax region given to a configuration saved without one (ar.billing.default-tax-region-code). Field-injected,
+     * not a constructor argument, so existing constructions of this service are unchanged; unset = no default.
+     */
+    @org.springframework.beans.factory.annotation.Value("${ar.billing.default-tax-region-code:}")
+    private String defaultTaxRegionCode;
+
+    void setDefaultTaxRegionCode(String defaultTaxRegionCode) {
+        this.defaultTaxRegionCode = defaultTaxRegionCode;
+    }
 
     // =========================================================
     // CREATE BILLING CONFIGURATION
@@ -135,11 +157,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         }
 
         TaxRegionMaster taxRegion =
-                taxRegionRepository.findById(
-                                request.getTaxRegionId())
-                        .orElseThrow(() ->
-                                new ResourceNotFoundException(
-                                        "Tax Region not found."));
+                resolveTaxRegion(request.getTaxRegionId(), null);
 
         /*
          * Validate project belongs to selected client (only for PROJECT context).
@@ -200,9 +218,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         /*
          * Time & Material validation.
          */
-        if (billingType.getBillingTypeName()
-                .trim()
-                .equalsIgnoreCase("Timesheet Based")) {
+        if (TmRateCardRules.isTimeAndMaterial(billingType)) {
 
             if (request.getPricingModel() == null) {
                 throw new ValidationException(
@@ -236,6 +252,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
             configuration.setBillingFrequency(billingFrequency);
         }
         configuration.setTaxRegion(taxRegion);
+        configuration.setSacCode(requireApprovedSac(request.getSacCode()));
 
         configuration.setBillingContext(billingContext);
         configuration.setProductName(request.getProductName());
@@ -361,6 +378,10 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
 
         validateTimeAndMaterialRateCards(configuration);
 
+        // Re-checked here as well as at submission: a configuration submitted before this check existed, or whose
+        // terms were removed while it waited, must not be approved into a configuration that bills nothing.
+        requireBillingTermsConfigured(configuration, "approved");
+
         /*
          * The milestone claim made when the plan was saved can have been overtaken since (another plan claimed the
          * milestone while this one waited). Re-check under the milestone locks before approving.
@@ -413,6 +434,15 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
 
         configuration.setUpdatedAt(
                 LocalDateTime.now());
+
+        /*
+         * An approved edit of the effective dates owes the acquisition of its new billing periods: the
+         * snapshots of the old window were cancelled when the edit was saved, and acquisition only runs
+         * against an APPROVED configuration. This clears the flag and requests the acquisition, which
+         * reads the source systems and therefore runs once this approval has committed - a source system
+         * that cannot be read must never roll an approval back.
+         */
+        snapshotResyncService.requestResyncIfPending(configuration);
 
         BillingConfiguration saved =
                 billingConfigurationRepository.save(
@@ -469,6 +499,85 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         }
 
         return mapToResponse(saved);
+    }
+
+    /**
+     * A Fixed Price, Recurring or Milestone Plan configuration bills only through the occurrences generated from its
+     * type-specific terms on approval. Without those terms approval generates nothing - silently - and the
+     * configuration is approved and ACTIVE while nothing ever reaches tax calculation or invoicing. Time &amp;
+     * Material is checked by {@link #validateTimeAndMaterialRateCards}; other or unknown billing types have no such
+     * terms and are not checked here.
+     */
+    private void requireBillingTermsConfigured(BillingConfiguration configuration, String action) {
+        if (configuration.getBillingType() == null) {
+            return;
+        }
+        com.AccountReceivableManagement.entity_enums.billing_data_acquisition.BillingType type =
+                com.AccountReceivableManagement.integration.billing_data_acquisition.BillingConfigurationIntegrationImpl
+                        .toBillingTypeEnum(configuration.getBillingType().getBillingTypeName());
+        if (type == null) {
+            return;
+        }
+        switch (type) {
+            case FIXED_PRICE -> {
+                if (billingFixedPriceRepository.findByBillingConfigurationAndIsActiveTrue(configuration).isEmpty()) {
+                    throw new ValidationException("This Fixed Price billing configuration cannot be " + action
+                            + ": add its fixed price details (contract value and billing schedule) first - without "
+                            + "them no billing occurrences can be generated.");
+                }
+            }
+            case RETAINER -> {
+                if (!billingRecurringConfigurationRepository.existsByBillingConfigurationAndIsActiveTrue(configuration)) {
+                    throw new ValidationException("This Recurring billing configuration cannot be " + action
+                            + ": add its recurring details (start date, end date, amount and billing frequency) first "
+                            + "- without them no billing occurrences can be generated.");
+                }
+            }
+            case MILESTONE -> {
+                BillingMilestonePlan plan = billingMilestonePlanRepository
+                        .findByBillingConfigurationAndIsActiveTrue(configuration).orElse(null);
+                if (plan == null || billingPaymentEntryRepository
+                        .findByMilestonePlanAndIsActiveTrueOrderBySequenceAsc(plan).isEmpty()) {
+                    throw new ValidationException("This Milestone Plan billing configuration cannot be " + action
+                            + ": add its milestone plan with at least one payment entry first - without it no "
+                            + "billing occurrences can be generated.");
+                }
+            }
+            default -> {
+                // Time & Material and Manual billing have no occurrence terms to check here.
+            }
+        }
+    }
+
+    /**
+     * The tax region of a configuration: the one requested, else the one it already has, else the configured default
+     * ({@code ar.billing.default-tax-region-code}). Under GST the region only selects the GST tax configuration - the
+     * intra-state / inter-state / export split comes from the company GST registration and the customer's tax profile
+     * - so users need not choose it; an explicit choice is still honoured (e.g. a future non-GST entity).
+     */
+    private TaxRegionMaster resolveTaxRegion(UUID requestedTaxRegionId, TaxRegionMaster current) {
+        if (requestedTaxRegionId != null) {
+            return taxRegionRepository.findById(requestedTaxRegionId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Tax Region not found."));
+        }
+        if (current != null) {
+            return current;
+        }
+        return defaultTaxRegion().orElseThrow(() -> new ValidationException(
+                defaultTaxRegionCode == null || defaultTaxRegionCode.isBlank()
+                        ? "Tax Region is required: none was selected and no default tax region is configured "
+                        + "(ar.billing.default-tax-region-code)."
+                        : "Tax Region is required: none was selected and the default tax region "
+                        + defaultTaxRegionCode + " does not exist or is inactive."));
+    }
+
+    /** The active tax region named by {@code ar.billing.default-tax-region-code}, if one is configured. */
+    private java.util.Optional<TaxRegionMaster> defaultTaxRegion() {
+        if (defaultTaxRegionCode == null || defaultTaxRegionCode.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return taxRegionRepository.findByTaxRegionCodeIgnoreCase(defaultTaxRegionCode.trim())
+                .filter(region -> !Boolean.FALSE.equals(region.getIsActive()));
     }
 
     private void revalidateMilestoneClaims(BillingConfiguration configuration) {
@@ -543,9 +652,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
      * billing types and configurations without a pricing model are not checked.
      */
     private void validateTimeAndMaterialRateCards(BillingConfiguration configuration) {
-        if (configuration.getBillingType() == null
-                || configuration.getBillingType().getBillingTypeName() == null
-                || !"Timesheet Based".equalsIgnoreCase(configuration.getBillingType().getBillingTypeName().trim())) {
+        if (!TmRateCardRules.isTimeAndMaterial(configuration.getBillingType())) {
             return;
         }
         PricingModel model = configuration.getPricingModel();
@@ -580,6 +687,19 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                         cards, card.getRateCardId(), role, card.getEffectiveFrom(), card.getEffectiveTo());
             }
         } else if (model == PricingModel.STANDARD) {
+            /*
+             * Standard billing prices a timesheet from a role-less rate card, falling back to the
+             * configuration's own hourly rate. With neither, nothing can ever be priced: every acquisition
+             * fails at the rate check instead, long after approval and with a message about one work date
+             * rather than about the configuration being unpriceable. Refuse it here, as Role-Based already
+             * refuses an empty rate schedule.
+             */
+            if (cards.isEmpty() && configuration.getHourlyRate() == null) {
+                throw new ValidationException(
+                        "Standard pricing requires an active rate card (without a role), or an hourly rate on "
+                                + "the billing configuration itself, before approval. This configuration has "
+                                + "neither, so no timesheet could be priced.");
+            }
             for (BillingTMRateCard card : cards) {
                 if (com.AccountReceivableManagement.util.TmRateCardRules.normalizeRole(card.getRoleName()) != null) {
                     throw new ValidationException("Standard pricing does not use role-specific rate cards, but the "
@@ -834,6 +954,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                                 ? configuration.getTaxRegion().getTaxRegionName()
                                 : null)
 
+                .sacCode(configuration.getSacCode())
                 .taxRegionCode(
                         configuration.getTaxRegion() != null
                                 ? configuration.getTaxRegion().getTaxRegionCode()
@@ -888,7 +1009,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                 builder.fixedPriceDetails(getFixedPriceDetails(configuration));
             } else if ("Recurring".equalsIgnoreCase(billingTypeName) || "Subscription".equalsIgnoreCase(billingTypeName)) {
                 builder.recurringDetails(getRecurringDetails(configuration));
-            } else if ("Timesheet Based".equalsIgnoreCase(billingTypeName.trim())) {
+            } else if (TmRateCardRules.isTimeAndMaterial(billingTypeName)) {
                 builder.tmRateCards(getTMRateCards(configuration));
             } else if ("Milestone Plan".equalsIgnoreCase(billingTypeName)) {
                 builder.milestoneSchedules(getMilestoneSchedules(configuration));
@@ -1051,6 +1172,9 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                 .roleName(rateCard.getRoleName())
                 .rate(rateCard.getRate())
                 .ratePeriod(rateCard.getRatePeriod())
+                // Normalised the same way the rate card endpoint does, so a card read through the
+                // configuration and through /tm-rate-cards never disagree about the base rate.
+                .includeBaseRateInInvoice(TmRateCalculator.isIncluded(rateCard.getIncludeBaseRateInInvoice()))
                 .effectiveFrom(rateCard.getEffectiveFrom())
                 .effectiveTo(rateCard.getEffectiveTo())
                 .remarks(rateCard.getRemarks())
@@ -1270,6 +1394,16 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                     + projectStart + ").");
         }
 
+        // Validate effectiveFrom is not after project end.
+        // effectiveTo is optional, so without this check a configuration whose
+        // whole window sits past the end of the project is accepted whenever
+        // effectiveTo is omitted.
+        if (effectiveFrom != null && effectiveFrom.isAfter(projectEnd)) {
+            throw new ValidationException(
+                    "Effective From date cannot be after Project End Date ("
+                    + projectEnd + ").");
+        }
+
         // Validate effectiveTo is not after project end
         if (effectiveTo != null && effectiveTo.isAfter(projectEnd)) {
             throw new ValidationException(
@@ -1322,6 +1456,42 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                 .toList();
     }
 
+
+    // =========================================================
+    // BILLING CONFIGURATION OVERVIEW (PAGED)
+    // =========================================================
+
+    /**
+     * One page of the overview list.
+     *
+     * This exists because {@link #getAllBillingConfigurations()} returns every
+     * configuration as a full {@code BillingConfigurationResponseDto}, and each of
+     * those costs extra queries for its fixed price / recurring / rate card /
+     * milestone details plus, while pending, its change snapshot. The overview
+     * table shows none of that, so the page is read as a flat projection instead.
+     */
+    @Override
+    @Transactional(readOnly = true)
+    public com.AccountReceivableManagement.dto.centralizeddto.PagedResponse<BillingConfigurationSummaryDto>
+    getBillingConfigurationOverview(
+            BillingConfigurationOverviewFilter filter,
+            int page,
+            int size) {
+
+        org.springframework.data.domain.Page<BillingConfigurationSummaryDto> result =
+                billingConfigurationOverviewQueryRepository.findOverviewPage(
+                        filter,
+                        org.springframework.data.domain.PageRequest.of(page, size));
+
+        return com.AccountReceivableManagement.dto.centralizeddto.PagedResponse.of(
+                result, result.getContent());
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public BillingConfigurationOverviewStatsDto getBillingConfigurationOverviewStats() {
+        return billingConfigurationOverviewQueryRepository.getOverviewStats();
+    }
 
 
     // =========================================================
@@ -1395,12 +1565,9 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                                             "Billing Frequency not found."));
         }
 
+        // Not sent (the field is defaulted, not chosen): keep the configuration's region, else the default.
         TaxRegionMaster taxRegion =
-                taxRegionRepository.findById(
-                                request.getTaxRegionId())
-                        .orElseThrow(() ->
-                                new ResourceNotFoundException(
-                                        "Tax Region not found."));
+                resolveTaxRegion(request.getTaxRegionId(), configuration.getTaxRegion());
 
         /*
          * Currency comes from the project/PMS.
@@ -1450,9 +1617,17 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
             configuration.setBillingFrequency(billingFrequency);
         }
         configuration.setTaxRegion(taxRegion);
+        configuration.setSacCode(requireApprovedSac(request.getSacCode()));
 
         configuration.setExpenseBillingEligible(
                 request.getExpenseBillingEligible());
+
+        /*
+         * The window as it was, so the snapshots acquired under it can be reconciled with the new one
+         * below (see snapshotResyncService).
+         */
+        LocalDate previousEffectiveFrom = configuration.getEffectiveFrom();
+        LocalDate previousEffectiveTo = configuration.getEffectiveTo();
 
         configuration.setEffectiveFrom(
                 request.getEffectiveFrom());
@@ -1505,6 +1680,15 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
             configuration.setUpdatedAt(LocalDateTime.now());
         }
 
+        /*
+         * A changed Effective From / Effective To re-cuts or drops billing periods that have already
+         * been acquired. Cancel the snapshots the new window leaves stale (which releases their claims
+         * on the underlying timesheets and expenses) and mark the configuration so that approving this
+         * edit acquires the periods of the new window.
+         */
+        snapshotResyncService.cancelSnapshotsStaleAfterEffectiveDateChange(
+                configuration, previousEffectiveFrom, previousEffectiveTo);
+
         BillingConfiguration saved =
                 billingConfigurationRepository.save(
                         configuration);
@@ -1549,6 +1733,9 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                 // APPROVED + ACTIVE → PENDING_APPROVAL + INACTIVE
                 // This requires re-approval after editing
                 configuration.setApprovalStatus(ApprovalStatus.PENDING_APPROVAL);
+                // The editor sent it for re-approval: they are its maker (maker-checker).
+                configuration.setSubmittedByUserId(
+                        com.AccountReceivableManagement.security.ActorContext.currentUserId());
                 configuration.setBillingStatus(BillingConfigurationStatus.INACTIVE);
                 configuration.setManuallyDeactivated(false);
                 configuration.setRejectionReason(null);
@@ -1828,6 +2015,12 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         configuration.setHourlyRate(
                 request.getHourlyRate());
 
+        // The tax region the request carries was ignored here, so a draft never had one. A draft may be incomplete:
+        // without a request value or a configured default it stays empty, and submission requires one.
+        configuration.setTaxRegion(request.getTaxRegionId() != null
+                ? resolveTaxRegion(request.getTaxRegionId(), null)
+                : defaultTaxRegion().orElse(null));
+
         // Currency comes from the project/PMS. T&M rate cards and discount periods are saved
         // right after draft creation, and the discount service requires the configuration's currency.
         if (project.getProjectBudgetCurrency() != null
@@ -2005,6 +2198,12 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
 
             configuration.setTaxRegion(
                     taxRegion);
+        } else if (configuration.getTaxRegion() == null) {
+            defaultTaxRegion().ifPresent(configuration::setTaxRegion);
+        }
+
+        if (request.getSacCode() != null) {
+            configuration.setSacCode(requireApprovedSac(request.getSacCode()));
         }
 
         // =========================================================
@@ -2052,6 +2251,10 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         configuration.setExpenseBillingEligible(
                 request.getExpenseBillingEligible());
 
+        /* The window as it was, for the snapshot reconciliation below. */
+        LocalDate previousEffectiveFrom = configuration.getEffectiveFrom();
+        LocalDate previousEffectiveTo = configuration.getEffectiveTo();
+
         configuration.setEffectiveFrom(
                 request.getEffectiveFrom());
 
@@ -2077,6 +2280,9 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         } else if (isApprovedAndActive) {
             // APPROVED+ACTIVE → PENDING_APPROVAL + INACTIVE
             configuration.setApprovalStatus(ApprovalStatus.PENDING_APPROVAL);
+            // The editor sent it for re-approval: they are its maker (maker-checker).
+            configuration.setSubmittedByUserId(
+                    com.AccountReceivableManagement.security.ActorContext.currentUserId());
             configuration.setBillingStatus(BillingConfigurationStatus.INACTIVE);
             configuration.setManuallyDeactivated(false);
             configuration.setRejectionReason(null);
@@ -2086,6 +2292,15 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
 
         configuration.setUpdatedAt(
                 LocalDateTime.now());
+
+        // =========================================================
+        // RECONCILE BILLING SNAPSHOTS WITH THE NEW EFFECTIVE WINDOW
+        // Cancels the snapshots the new Effective From / Effective To
+        // leaves stale and marks the configuration so that approving
+        // this edit acquires the periods of the new window.
+        // =========================================================
+        snapshotResyncService.cancelSnapshotsStaleAfterEffectiveDateChange(
+                configuration, previousEffectiveFrom, previousEffectiveTo);
 
         // =========================================================
         // SAVE
@@ -2126,6 +2341,7 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         clone.setPaymentTerm(original.getPaymentTerm());
         clone.setBillingFrequency(original.getBillingFrequency());
         clone.setTaxRegion(original.getTaxRegion());
+        clone.setSacCode(original.getSacCode());
         clone.setContractValue(original.getContractValue());
         clone.setExpenseBillingEligible(original.getExpenseBillingEligible());
         clone.setEffectiveFrom(original.getEffectiveFrom());
@@ -2303,8 +2519,19 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
 
         validateEffectiveDates(configuration);
 
+        requireBillingTermsConfigured(configuration, "submitted for approval");
+
+        // Tax calculation needs a tax region; a draft saved without one gets the default here, or is refused.
+        if (configuration.getTaxRegion() == null) {
+            configuration.setTaxRegion(resolveTaxRegion(null, null));
+        }
+
         configuration.setApprovalStatus(
                 ApprovalStatus.PENDING_APPROVAL);
+
+        // The maker, so that approve() can refuse the same user (maker-checker).
+        configuration.setSubmittedByUserId(
+                com.AccountReceivableManagement.security.ActorContext.currentUserId());
 
         /*
          * Pending approval configurations are never billable.
@@ -2392,72 +2619,16 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
         );
     }
 
+    /**
+     * The status this configuration should hold today. The rule itself lives in
+     * {@link BillingConfigurationStatusRule}, shared with {@link BillingConfigurationStatusScheduler} so that the
+     * value written at approval and the value the scheduler writes a minute later cannot disagree.
+     */
     private BillingConfigurationStatus calculateBillingStatus(
             BillingConfiguration configuration,
             LocalDate today) {
 
-        /*
-         * Only APPROVED configurations can become ACTIVE.
-         */
-        if (configuration.getApprovalStatus()
-                != ApprovalStatus.APPROVED) {
-
-            return BillingConfigurationStatus.INACTIVE;
-        }
-
-        /*
-         * Manually deactivated configurations must stay inactive.
-         * The scheduler also uses this method.
-         */
-        if (Boolean.TRUE.equals(
-                configuration.getManuallyDeactivated())) {
-
-            return BillingConfigurationStatus.INACTIVE;
-        }
-
-        /*
-         * Effective From is mandatory.
-         */
-        if (configuration.getEffectiveFrom() == null) {
-
-            return BillingConfigurationStatus.INACTIVE;
-        }
-
-        /*
-         * Billing period has not started yet.
-         */
-        if (today.isBefore(
-                configuration.getEffectiveFrom())) {
-
-            return BillingConfigurationStatus.INACTIVE;
-        }
-
-        /*
-         * Billing period has ended.
-         */
-        /*
-         * Project duration has ended.
-         */
-        if (configuration.getProject() != null
-                && configuration.getProject().getEndDate() != null
-                && today.isAfter(configuration.getProject().getEndDate())) {
-
-            return BillingConfigurationStatus.EXPIRED;
-        }
-
-        /*
-         * Billing period has ended.
-         */
-        if (configuration.getEffectiveTo() != null
-                && today.isAfter(configuration.getEffectiveTo())) {
-
-            return BillingConfigurationStatus.EXPIRED;
-        }
-
-        /*
-         * Configuration is within its effective period.
-         */
-        return BillingConfigurationStatus.ACTIVE;
+        return BillingConfigurationStatusRule.statusOn(configuration, today);
     }
 
     @Override
@@ -2674,4 +2845,30 @@ public class BillingConfigurationServiceImpl implements BillingConfigurationServ
                 contractValue);
     }
 
+
+    // =========================================================
+    // PROJECT-LEVEL SAC (GST / TDS compliance)
+    // =========================================================
+
+    /** Optional: validates a selected SAC against the approved SAC master. Setter-injected (absent in older tests). */
+    private com.AccountReceivableManagement.service_Imple.tax_compliance.TaxComplianceConfigurationService
+            taxComplianceConfigurationService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setTaxComplianceConfigurationService(
+            com.AccountReceivableManagement.service_Imple.tax_compliance.TaxComplianceConfigurationService service) {
+        this.taxComplianceConfigurationService = service;
+    }
+
+    /** Null/blank = no project SAC; otherwise it must be an approved, active SAC of the tax master. */
+    private String requireApprovedSac(String sacCode) {
+        if (sacCode == null || sacCode.isBlank()) {
+            return null;
+        }
+        String code = sacCode.trim();
+        if (taxComplianceConfigurationService != null) {
+            taxComplianceConfigurationService.requireApprovedSac(code);
+        }
+        return code;
+    }
 }

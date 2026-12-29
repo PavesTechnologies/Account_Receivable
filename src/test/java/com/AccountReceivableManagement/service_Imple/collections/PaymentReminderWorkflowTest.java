@@ -8,6 +8,9 @@ import com.AccountReceivableManagement.dto.payment.PaymentDtos;
 import com.AccountReceivableManagement.entity.client_entity.Client;
 import com.AccountReceivableManagement.entity.collections.PaymentReminder;
 import com.AccountReceivableManagement.entity.invoice_generation.Invoice;
+import com.AccountReceivableManagement.entity.invoice_generation.InvoiceDelivery;
+import com.AccountReceivableManagement.entity_enums.invoice_generation.InvoiceDeliveryStatus;
+import com.AccountReceivableManagement.repo.invoice_generation.InvoiceDeliveryRepository;
 import com.AccountReceivableManagement.entity.projectbilling_config.CurrencyMaster;
 import com.AccountReceivableManagement.entity.receivable.Receivable;
 import com.AccountReceivableManagement.entity_enums.collections.CommunicationChannel;
@@ -107,6 +110,7 @@ class PaymentReminderWorkflowTest {
 
     @Autowired private PlatformTransactionManager transactionManager;
     @Autowired private InvoiceRepository invoiceRepository;
+    @Autowired private InvoiceDeliveryRepository deliveryRepository;
     @Autowired private ReceivableRepository receivableRepository;
     @Autowired private PaymentRepository paymentRepository;
     @Autowired private PaymentAllocationRepository allocationRepository;
@@ -172,6 +176,7 @@ class PaymentReminderWorkflowTest {
             reversalRepository.deleteAll();
             paymentRepository.deleteAll();
             receivableRepository.deleteAll();
+            deliveryRepository.deleteAll();
             invoiceRepository.deleteAll();
         });
     }
@@ -191,22 +196,39 @@ class PaymentReminderWorkflowTest {
 
     private PaymentReminderService reminders(long days) {
         return new PaymentReminderService(policyRepository, ruleRepository, reminderRepository, escalationRepository,
-                reminderEventRepository, receivableRepository, invoiceRepository, clients, promises(days), smtp,
-                authorizer, transactionManager, shifted(days));
+                reminderEventRepository, receivableRepository, invoiceRepository, deliveryRepository, clients,
+                promises(days), smtp, authorizer, transactionManager, shifted(days));
     }
 
+    /** A SENT invoice with its SENT delivery record and receivable (the normal delivered invoice). */
     private UUID sentInvoice(String number, String amount, LocalDate dueDate) {
+        return invoice(number, amount, dueDate, InvoiceStatus.SENT, InvoiceDeliveryStatus.SENT, true);
+    }
+
+    /**
+     * An invoice in {@code status}, with a delivery record in {@code delivery} (none when null) and, when
+     * {@code receivable}, its receivable - written directly, as the delivery workflow / older releases left them.
+     */
+    private UUID invoice(String number, String amount, LocalDate dueDate, InvoiceStatus status,
+                         InvoiceDeliveryStatus delivery, boolean receivable) {
         return tx.execute(s -> {
             Invoice invoice = invoiceRepository.save(Invoice.builder().invoiceNumber(number).clientId(CUSTOMER)
                     .clientName("Acme").email(INVOICE_EMAIL).projectId(1L).billingPeriodStart(dueDate.minusDays(60))
                     .billingPeriodEnd(dueDate.minusDays(31)).currencyCode("USD").subtotal(new BigDecimal(amount))
                     .totalTaxAmount(BigDecimal.ZERO).grandTotal(new BigDecimal(amount)).taxCalculationId(UUID.randomUUID())
                     .invoiceDate(dueDate.minusDays(30)).dueDate(dueDate).generatedAt(LocalDateTime.now())
-                    .status(InvoiceStatus.SENT).build());
-            receivableRepository.save(Receivable.builder().invoice(invoice).invoiceNumber(number).clientId(CUSTOMER)
-                    .clientName("Acme").projectId(1L).currencyCode("USD").invoiceDate(invoice.getInvoiceDate())
-                    .dueDate(dueDate).invoiceAmount(new BigDecimal(amount))
-                    .outstandingBalance(new BigDecimal(amount)).status(ReceivableStatus.OUTSTANDING).build());
+                    .status(status).build());
+            if (delivery != null) {
+                deliveryRepository.save(InvoiceDelivery.builder().invoiceId(invoice.getInvoiceId())
+                        .recipientEmail(INVOICE_EMAIL).status(delivery)
+                        .sentAt(delivery == InvoiceDeliveryStatus.SENT ? LocalDateTime.now() : null).build());
+            }
+            if (receivable) {
+                receivableRepository.save(Receivable.builder().invoice(invoice).invoiceNumber(number).clientId(CUSTOMER)
+                        .clientName("Acme").projectId(1L).currencyCode("USD").invoiceDate(invoice.getInvoiceDate())
+                        .dueDate(dueDate).invoiceAmount(new BigDecimal(amount))
+                        .outstandingBalance(new BigDecimal(amount)).status(ReceivableStatus.OUTSTANDING).build());
+            }
             return invoice.getInvoiceId();
         });
     }
@@ -268,6 +290,106 @@ class PaymentReminderWorkflowTest {
         policy(3, 6, 3, false, 30);
         assertThat(ruleRepository.count()).isEqualTo(6);
         assertThat(reminders.policy().reminderOffsetsDays()).containsExactly(-7, 0, 3, 7, 15);
+    }
+
+    // ================================================================ dispatch eligibility (delivery record + receivable)
+
+    @Test
+    void sentReadyToSendAndApproved_withASuccessfulDelivery_areEligible_andNoInvoiceIsChangedOrResent() {
+        policy(3, 6, 3, false, 30);
+        LocalDate due = TODAY.minusDays(4);
+        UUID sent = invoice("INV-D-SENT", "1000.00", due, InvoiceStatus.SENT, InvoiceDeliveryStatus.SENT, true);
+        UUID ready = invoice("INV-D-READY", "1000.00", due, InvoiceStatus.READY_TO_SEND, InvoiceDeliveryStatus.SENT, true);
+        UUID approved = invoice("INV-D-APPR", "1000.00", due, InvoiceStatus.APPROVED, InvoiceDeliveryStatus.SENT, true);
+        UUID simulated = invoice("INV-D-SIM", "1000.00", due, InvoiceStatus.READY_TO_SEND,
+                InvoiceDeliveryStatus.SIMULATED, true);
+        UUID promised = invoice("INV-D-PTP", "1000.00", due, InvoiceStatus.READY_TO_SEND, InvoiceDeliveryStatus.SENT, true);
+        inTx(() -> promises(0).create(new CollectionsDtos.PromiseRequest(CUSTOMER, promised, "USD",
+                List.of(new CollectionsDtos.InstallmentRequest(TODAY.plusDays(5), new BigDecimal("1000.00"))),
+                CommunicationChannel.PHONE, null, null, null, null, null, null)));
+        pay(ready, "400.00"); // partially paid legacy READY_TO_SEND invoice
+
+        List<ReminderDtos.EligibleInvoice> positions = reminders.eligibleInvoices(null, null, null, 0, 50).getContent();
+        assertThat(positions).filteredOn(ReminderDtos.EligibleInvoice::eligible)
+                .extracting(ReminderDtos.EligibleInvoice::invoiceNumber)
+                .containsExactlyInAnyOrder("INV-D-SENT", "INV-D-READY", "INV-D-APPR", "INV-D-SIM");
+        // Promise-to-Pay restriction is unchanged, whatever the dispatch status.
+        assertThat(positions).filteredOn(p -> p.invoiceNumber().equals("INV-D-PTP")).singleElement()
+                .satisfies(p -> assertThat(p.ineligibleReason()).isEqualTo(IneligibleReason.COMMITMENT_ACTIVE));
+
+        ReminderDtos.RunResult run = reminders.runOnce();
+
+        assertThat(run.sent()).isEqualTo(4);
+        assertThat(remindersOf(promised)).isEmpty();
+        PaymentReminder partial = remindersOf(ready).get(0);
+        assertThat(partial.getStatus()).isEqualTo(ReminderStatus.SENT);
+        assertThat(partial.getOutstandingAtSend()).isEqualByComparingTo("600.00");
+        assertThat(partial.getBody()).contains("USD 600.00").contains("received USD 400.00");
+        for (UUID id : List.of(sent, approved, simulated)) {
+            assertThat(remindersOf(id)).singleElement()
+                    .satisfies(r -> assertThat(r.getStatus()).isEqualTo(ReminderStatus.SENT));
+        }
+        // Invoices are read only: statuses kept, no delivery added, the invoice email never re-sent.
+        assertThat(invoiceRepository.findById(ready).orElseThrow().getStatus()).isEqualTo(InvoiceStatus.READY_TO_SEND);
+        assertThat(invoiceRepository.findById(approved).orElseThrow().getStatus()).isEqualTo(InvoiceStatus.APPROVED);
+        assertThat(deliveryRepository.count()).isEqualTo(5);
+        verify(smtp, never()).sendEmailWithAttachment(anyString(), anyString(), anyString(), any(), anyString(),
+                anyString());
+    }
+
+    @Test
+    void missingOrUnsuccessfulDelivery_isNotDispatched_evenWithAReceivable() {
+        policy(3, 6, 3, true, 30);
+        LocalDate due = TODAY.minusDays(40);
+        invoice("INV-N-READY", "100.00", due, InvoiceStatus.READY_TO_SEND, null, true);
+        invoice("INV-N-FAILED", "100.00", due, InvoiceStatus.READY_TO_SEND, InvoiceDeliveryStatus.FAILED, true);
+        invoice("INV-N-UNCERTAIN", "100.00", due, InvoiceStatus.SENT, InvoiceDeliveryStatus.UNCERTAIN, true);
+        UUID sentNoDelivery = invoice("INV-N-SENT", "100.00", due, InvoiceStatus.SENT, null, true);
+        invoice("INV-N-REJECTED", "100.00", due, InvoiceStatus.REJECTED, InvoiceDeliveryStatus.SENT, true);
+
+        assertThat(reminders.eligibleInvoices(null, null, null, 0, 50).getContent()).hasSize(5)
+                .allSatisfy(p -> {
+                    assertThat(p.eligible()).isFalse();
+                    assertThat(p.ineligibleReason()).isEqualTo(IneligibleReason.INVOICE_NOT_SENT);
+                });
+        ReminderDtos.RunResult run = reminders.runOnce();
+        assertThat(run.scheduled()).isZero();
+        assertThat(run.escalated()).as("never escalated either").isZero();
+        assertThatThrownBy(() -> reminders.sendNow(new ReminderDtos.SendRequest(sentNoDelivery, null, null,
+                "override cannot lift it", null)))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("INV-N-SENT has not been delivered");
+        assertThatThrownBy(() -> reminders.schedule(new ReminderDtos.ScheduleRequest(sentNoDelivery,
+                TODAY.plusDays(1), null, null, null))).hasMessageContaining("has not been delivered");
+        assertThat(reminderRepository.count()).isZero();
+        verify(smtp, never()).sendMessage(anyString(), anyString(), anyList(), anyString(), anyString());
+    }
+
+    @Test
+    void missingReceivable_saysWhetherTheInvoiceWasNotDeliveredOrItsReceivableIsPending() {
+        UUID deliveredNoReceivable = invoice("INV-M-PENDING", "100.00", TODAY.minusDays(3), InvoiceStatus.SENT,
+                InvoiceDeliveryStatus.SENT, false);
+        UUID notDelivered = invoice("INV-M-NEW", "100.00", TODAY.plusDays(10), InvoiceStatus.READY_TO_SEND,
+                null, false);
+
+        assertThatThrownBy(() -> reminders.sendNow(new ReminderDtos.SendRequest(deliveredNoReceivable, null, null,
+                null, null)))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("INV-M-PENDING was delivered, but its receivable has not been created yet");
+        assertThatThrownBy(() -> reminders.invoiceHistory(deliveredNoReceivable))
+                .hasMessageContaining("receivable has not been created yet");
+        assertThatThrownBy(() -> reminders.schedule(new ReminderDtos.ScheduleRequest(notDelivered, TODAY.plusDays(1),
+                null, null, null)))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("INV-M-NEW has not been delivered to the customer (status READY_TO_SEND, "
+                        + "no successful delivery record)");
+        assertThatThrownBy(() -> reminders.invoiceHistory(UUID.randomUUID()))
+                .isInstanceOf(GlobalExceptionHandler.ResourceNotFoundException.class);
+
+        // Invoices without a receivable never appear and never get one from reminders.
+        assertThat(reminders.eligibleInvoices(null, null, null, 0, 50).getContent()).isEmpty();
+        assertThat(receivableRepository.findByInvoiceId(deliveredNoReceivable)).isEmpty();
+        assertThat(reminderRepository.count()).isZero();
     }
 
     // ================================================================ automatic scheduling and sending
@@ -408,7 +530,8 @@ class PaymentReminderWorkflowTest {
         Clock inAnHour = Clock.offset(Clock.systemDefaultZone(), Duration.ofHours(1));
         PaymentReminderService hourLater = new PaymentReminderService(policyRepository, ruleRepository,
                 reminderRepository, escalationRepository, reminderEventRepository, receivableRepository,
-                invoiceRepository, clients, promises(0), smtp, authorizer, transactionManager, inAnHour);
+                invoiceRepository, deliveryRepository, clients, promises(0), smtp, authorizer, transactionManager,
+                inAnHour);
         hourLater.runOnce();
         PaymentReminder r = reminderRepository.findById(failed.reminderId()).orElseThrow();
         assertThat(r.getAttempts()).isEqualTo(2);

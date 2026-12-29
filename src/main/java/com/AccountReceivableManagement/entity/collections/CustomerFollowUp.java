@@ -17,12 +17,17 @@ import java.util.UUID;
 @Entity
 @Table(
         name = "customer_follow_up",
-        uniqueConstraints = @UniqueConstraint(name = "uk_customer_follow_up_idempotency", columnNames = "idempotency_key"),
+        uniqueConstraints = {
+                @UniqueConstraint(name = "uk_customer_follow_up_idempotency", columnNames = "idempotency_key"),
+                // one OPEN TDS follow-up per deduction and category (TdsFollowUpService); cleared when closed
+                @UniqueConstraint(name = "uk_customer_follow_up_open_key", columnNames = "open_key")
+        },
         indexes = {
                 @Index(name = "idx_follow_up_client", columnList = "client_id"),
                 @Index(name = "idx_follow_up_status_date", columnList = "status, scheduled_date"),
                 @Index(name = "idx_follow_up_assignee", columnList = "assigned_to_user_id"),
-                @Index(name = "idx_follow_up_promise", columnList = "payment_promise_id")
+                @Index(name = "idx_follow_up_promise", columnList = "payment_promise_id"),
+                @Index(name = "idx_follow_up_tds_deduction", columnList = "tds_deduction_id")
         }
 )
 @Getter
@@ -96,6 +101,24 @@ public class CustomerFollowUp {
     @Column(name = "idempotency_key", length = 100)
     private String idempotencyKey;
 
+    /** What the follow-up is about; null = PAYMENT (every follow-up created before categories existed). */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "category", length = 30, columnDefinition = "VARCHAR(30)")
+    private com.AccountReceivableManagement.entity_enums.collections.FollowUpCategory category;
+
+    /** The customer TDS deduction a TDS follow-up is about (TDS categories only). */
+    @Column(name = "tds_deduction_id")
+    private UUID tdsDeductionId;
+
+    /** {@code TDS:<deduction>:<category>} while the follow-up is open, null once closed: no duplicate open item. */
+    @Column(name = "open_key", length = 80)
+    private String openKey;
+
+    /** PAYMENT when no category is stored. */
+    public com.AccountReceivableManagement.entity_enums.collections.FollowUpCategory effectiveCategory() {
+        return category != null ? category : com.AccountReceivableManagement.entity_enums.collections.FollowUpCategory.PAYMENT;
+    }
+
     @Column(name = "created_by", length = 100)
     private String createdBy;
 
@@ -124,5 +147,9 @@ public class CustomerFollowUp {
     @PreUpdate
     public void preUpdate() {
         updatedAt = LocalDateTime.now();
+        // a closed follow-up (by any path: user, TDS verification) releases its open-item key
+        if (status == FollowUpStatus.COMPLETED || status == FollowUpStatus.CANCELLED) {
+            openKey = null;
+        }
     }
 }

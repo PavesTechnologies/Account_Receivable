@@ -5,6 +5,9 @@ import com.AccountReceivableManagement.dto.dashboard.ActivityEventDto;
 import com.AccountReceivableManagement.dto.dashboard.AgingBucketDto;
 import com.AccountReceivableManagement.dto.dashboard.ArDashboardSummaryDto;
 import com.AccountReceivableManagement.dto.dashboard.BillingModelSliceDto;
+import com.AccountReceivableManagement.dto.dashboard.CollectionsDto;
+import com.AccountReceivableManagement.dto.receivable_reporting.ReceivableReportingDtos;
+import com.AccountReceivableManagement.service_Imple.receivable_reporting.ReceivableReportingService;
 import com.AccountReceivableManagement.dto.dashboard.CurrencyAmountDto;
 import com.AccountReceivableManagement.dto.dashboard.DashboardInvoiceRowDto;
 import com.AccountReceivableManagement.dto.dashboard.DashboardInvoiceView;
@@ -52,6 +55,7 @@ import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -65,6 +69,9 @@ class ArDashboardServiceImplTest {
     @Mock
     private ArDashboardQueryRepository repository;
 
+    @Mock
+    private ReceivableReportingService reporting;
+
     private ArDashboardProperties properties;
     private ArDashboardServiceImpl service;
 
@@ -72,7 +79,10 @@ class ArDashboardServiceImplTest {
     void setUp() {
         properties = new ArDashboardProperties();
         Clock clock = Clock.fixed(AS_OF.atTime(9, 0).toInstant(ZoneOffset.UTC), ZoneOffset.UTC);
-        service = new ArDashboardServiceImpl(repository, properties, clock);
+        service = new ArDashboardServiceImpl(repository, properties, reporting, clock);
+        org.mockito.Mockito.lenient().when(reporting.collectionPerformance(any(), any(), any(), any()))
+                .thenAnswer(inv -> new ReceivableReportingDtos.CollectionPerformance(inv.getArgument(0),
+                        inv.getArgument(1), 1, null, null, List.of()));
     }
 
     // ------------------------------------------------------------------ period windows & buckets
@@ -144,17 +154,82 @@ class ArDashboardServiceImplTest {
         assertThat(overdueItem.getOldestDays()).isEqualTo(82);
     }
 
-    @Test
-    void collectionsAreAlwaysReportedAsNotTracked() {
-        ArDashboardSummaryDto summary = service.getSummary(DashboardPeriod.YTD, AS_OF);
+    // ------------------------------------------------------------------ collections (Phase 7)
 
-        assertThat(summary.getKpis().getCollections().isTracked()).isFalse();
-        assertThat(summary.getKpis().getCollections().getReason()).contains("No payment or receipt data");
-        assertThat(summary.getKpis().getCollections().getCollected()).isNull();
-        assertThat(summary.getKpis().getCollections().getDsoDays()).isNull();
-        assertThat(summary.getKpis().getCollections().getCollectionRate()).isNull();
-        assertThat(summary.getTrend()).allSatisfy(point -> assertThat(point.getCollected()).isNull());
-        assertThat(summary.getNotes()).isNotEmpty();
+    private static ReceivableReportingDtos.CurrencyCollectionPerformance perf(String currency, String collected,
+                                                                             String rate, String dso) {
+        return new ReceivableReportingDtos.CurrencyCollectionPerformance(currency, BigDecimal.ZERO, BigDecimal.ZERO,
+                new BigDecimal(collected), 1, BigDecimal.ZERO, BigDecimal.ZERO, rate == null ? null : new BigDecimal(rate),
+                dso == null ? null : new BigDecimal(dso), 0, null, null, 0, 0, null);
+    }
+
+    @Test
+    void collections_singleCurrency_comeFromTheReportingCalculation_forTheDashboardPeriod() {
+        when(reporting.collectionPerformance(LocalDate.of(2026, 1, 1), AS_OF, null, null))
+                .thenReturn(new ReceivableReportingDtos.CollectionPerformance(LocalDate.of(2026, 1, 1), AS_OF, 295, null,
+                        null, List.of(perf("INR", "125000.00", "62.50", "41.30"))));
+
+        CollectionsDto collections = service.getSummary(DashboardPeriod.YTD, AS_OF).getKpis().getCollections();
+
+        assertThat(collections.isTracked()).isTrue();
+        assertThat(collections.getReason()).isNull();
+        assertThat(collections.getCollected()).singleElement().satisfies(c -> {
+            assertThat(c.getCurrencyCode()).isEqualTo("INR");
+            assertThat(c.getAmount()).isEqualByComparingTo("125000.00");
+        });
+        assertThat(collections.getCollectionRate()).isEqualByComparingTo("62.50");
+        assertThat(collections.getDsoDays()).isEqualByComparingTo("41.30");
+        assertThat(collections.getPeriodStart()).isEqualTo(LocalDate.of(2026, 1, 1));
+        assertThat(collections.getPeriodEnd()).isEqualTo(AS_OF);
+        assertThat(collections.getByCurrency()).hasSize(1);
+        verify(reporting).collectionPerformance(LocalDate.of(2026, 1, 1), AS_OF, null, null);
+    }
+
+    @Test
+    void collections_severalCurrencies_keepRatiosPerCurrencyOnly() {
+        when(reporting.collectionPerformance(any(), any(), any(), any()))
+                .thenReturn(new ReceivableReportingDtos.CollectionPerformance(LocalDate.of(2026, 10, 1), AS_OF, 22, null,
+                        null, List.of(perf("INR", "100.00", "50.00", "30.00"), perf("USD", "10.00", "80.00", "12.00"))));
+
+        CollectionsDto collections = service.getSummary(DashboardPeriod.MTD, AS_OF).getKpis().getCollections();
+
+        assertThat(collections.isTracked()).isTrue();
+        assertThat(collections.getReason()).contains("per currency");
+        assertThat(collections.getCollected()).extracting(CurrencyAmountDto::getCurrencyCode).containsExactly("INR", "USD");
+        assertThat(collections.getCollectionRate()).as("never combined across currencies").isNull();
+        assertThat(collections.getDsoDays()).isNull();
+        assertThat(collections.getByCurrency()).extracting(ReceivableReportingDtos.CurrencyCollectionPerformance::dsoDays)
+                .usingElementComparator(BigDecimal::compareTo)
+                .containsExactly(new BigDecimal("30.00"), new BigDecimal("12.00"));
+    }
+
+    @Test
+    void collections_emptyData_isTrackedWithNothingCollected() {
+        CollectionsDto collections = service.getSummary(DashboardPeriod.YTD, AS_OF).getKpis().getCollections();
+
+        assertThat(collections.isTracked()).isTrue();
+        assertThat(collections.getCollected()).isEmpty();
+        assertThat(collections.getCollectionRate()).isNull();
+        assertThat(collections.getDsoDays()).isNull();
+        assertThat(service.getSummary(DashboardPeriod.YTD, AS_OF).getNotes())
+                .anySatisfy(note -> assertThat(note).contains("/api/v1/receivables/collections/performance"))
+                .noneSatisfy(note -> assertThat(note).contains("No payment or receipt data"));
+    }
+
+    @Test
+    void collections_futureAsOf_isClampedToToday_andAnUnservableDateIsNotTrackedWithItsReason() {
+        // asOf next week, same month: the window ends today.
+        service.getSummary(DashboardPeriod.MTD, AS_OF.plusDays(7));
+        verify(reporting).collectionPerformance(AS_OF.withDayOfMonth(1), AS_OF, null, null);
+
+        // asOf next month: the window starts after today - reported, not failed.
+        when(reporting.collectionPerformance(eq(AS_OF.plusMonths(1).withDayOfMonth(1)), eq(AS_OF), any(), any()))
+                .thenThrow(new com.AccountReceivableManagement.global_exception_handler.GlobalExceptionHandler
+                        .ValidationException("fromDate must be on or before toDate."));
+        CollectionsDto collections = service.getSummary(DashboardPeriod.MTD, AS_OF.plusMonths(1)).getKpis()
+                .getCollections();
+        assertThat(collections.isTracked()).isFalse();
+        assertThat(collections.getReason()).contains("fromDate must be on or before toDate");
     }
 
     @Test

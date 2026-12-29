@@ -74,11 +74,35 @@ public class BillingDataAcquisitionResponseDto {
     private String generationMode;
 
     /**
-     * Acquisition-level status ({@link com.AccountReceivableManagement.entity_enums.billing_data_acquisition.BillingAcquisitionStatus}
-     * name), resolved from the matching Billing Acquisition Record.
-     * Defaults to "NOT_ACQUIRED" when no matching record exists yet.
+     * Where this configuration stands in the billing period that is open now
+     * ({@link com.AccountReceivableManagement.entity_enums.billing_data_acquisition.AcquisitionViewStatus}
+     * name). Derived at read time from the current period, that period's
+     * acquisition record and that batch's invoice - see
+     * {@link BillingAcquisitionSummaryDto#getStatus()}; both listings resolve it
+     * the same way so they cannot disagree.
      */
     private String status;
+
+    /**
+     * The billing period {@code status} is about: the latest period that has
+     * started as of today. Null when it cannot be derived.
+     */
+    @JsonInclude(JsonInclude.Include.ALWAYS)
+    private AcquisitionPeriodDto currentPeriod;
+
+    /**
+     * The single action the console should offer for {@code currentPeriod}
+     * ({@link com.AccountReceivableManagement.entity_enums.billing_data_acquisition.AcquisitionNextAction}
+     * name).
+     */
+    private String nextAction;
+
+    /**
+     * The most recent period of this configuration that produced an invoice,
+     * with that invoice's live status. Null until the first invoice exists.
+     */
+    @JsonInclude(JsonInclude.Include.ALWAYS)
+    private LastBilledDto lastBilled;
 
     /**
      * Final invoice identifier from the matching Billing Acquisition Record, if any.

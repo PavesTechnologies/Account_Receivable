@@ -29,6 +29,7 @@ import com.AccountReceivableManagement.repo.projectbilling_config.BillingRecurri
 import com.AccountReceivableManagement.repo.projectbilling_config.BillingScheduleRepository;
 import com.AccountReceivableManagement.repo.tax_calculation.TaxCalculationRepository;
 import com.AccountReceivableManagement.service_interface.projectbilling_config.BillingOccurrenceTransactionService;
+import com.AccountReceivableManagement.util.TmRateCardRules;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -802,20 +803,15 @@ public class BillingOccurrenceServiceImpl {
      * "Time &amp; Material" spellings InvoiceServiceImpl recognises.
      */
     private boolean isTimeAndMaterial(BillingTypeMaster billingType) {
-        if (billingType == null || billingType.getBillingTypeName() == null) {
-            return false;
-        }
-        return TIME_AND_MATERIAL_BILLING_TYPE_NAMES.contains(
-                billingType.getBillingTypeName().trim().toLowerCase(Locale.ROOT));
+        return TmRateCardRules.isTimeAndMaterial(billingType);
     }
 
     /**
-     * Lower-case Time &amp; Material billing type names in use: "Timesheet Based"
-     * (the master name the rate card validation requires) and the
-     * "Time &amp; Material" spellings InvoiceServiceImpl recognises.
+     * Lower-case Time &amp; Material billing type names in use, kept here only as the name the
+     * repository queries and their tests already pass; {@link TmRateCardRules} owns the list.
      */
-    public static final Set<String> TIME_AND_MATERIAL_BILLING_TYPE_NAMES = Set.of(
-            "timesheet based", "time & material", "time and material", "time_material");
+    public static final Set<String> TIME_AND_MATERIAL_BILLING_TYPE_NAMES =
+            TmRateCardRules.TIME_AND_MATERIAL_BILLING_TYPE_NAMES;
 
     private boolean isOneTimeFrequency(BillingFrequencyMaster frequency) {
         return frequency.getBillingFrequencyName() != null
@@ -1056,6 +1052,56 @@ public class BillingOccurrenceServiceImpl {
     }
 
     /**
+     * True when re-anchoring a schedule from {@code currentAnchor} to {@code newAnchor} leaves every existing
+     * period boundary where it is - that is, when {@code currentAnchor} is still the start of a period in the
+     * schedule the new anchor produces.
+     *
+     * <p>Effective From is the anchor of the whole T&amp;M billing calendar
+     * ({@link #resolveTimeAndMaterialBillingPeriods}), so moving it normally shifts every period: a weekly
+     * configuration anchored on 3 Dec bills 3-9 Dec, and the same one anchored on 1 Dec bills 1-7 Dec. Once a
+     * period has been acquired, that shift produces overlapping periods and a second invoice for days already
+     * billed. Moving the anchor back by a whole number of periods (3 Dec to 26 Nov, weekly) does not: it only
+     * adds earlier periods ahead of the ones that exist.</p>
+     *
+     * <p>Decided by walking the schedule rather than by date arithmetic, so the month-end and fixed-day rules
+     * of {@link #calculatePeriodEndDate(LocalDate, LocalDate, BillingFrequencyMaster)} apply here unchanged
+     * instead of being restated - and cannot drift from them.</p>
+     *
+     * @return false for a null anchor or frequency, or an anchor moved later: neither can be shown to be safe
+     */
+    public boolean preservesPeriodBoundaries(LocalDate currentAnchor,
+                                             LocalDate newAnchor,
+                                             BillingFrequencyMaster frequency) {
+
+        if (currentAnchor == null || newAnchor == null) {
+            return false;
+        }
+        if (currentAnchor.isEqual(newAnchor)) {
+            return true;
+        }
+        if (newAnchor.isAfter(currentAnchor)) {
+            // The schedule would start later than a period that already exists: never safe.
+            return false;
+        }
+        if (frequency == null || isOneTimeFrequency(frequency)
+                || frequency.getDurationUnit() == null
+                || frequency.getDurationValue() == null || frequency.getDurationValue() <= 0) {
+            return false;
+        }
+
+        LocalDate periodStart = newAnchor;
+        while (periodStart.isBefore(currentAnchor)) {
+            LocalDate periodEnd = calculatePeriodEndDate(newAnchor, periodStart, frequency);
+            if (!periodEnd.isAfter(periodStart.minusDays(1))) {
+                // A frequency that does not advance would loop forever; treat it as not provably safe.
+                return false;
+            }
+            periodStart = periodEnd.plusDays(1);
+        }
+        return periodStart.isEqual(currentAnchor);
+    }
+
+    /**
      * Checks if a billing frequency is eligible for the given date range.
      * A frequency is eligible if at least one complete billing cycle fits within the range.
      * 
@@ -1113,14 +1159,16 @@ public class BillingOccurrenceServiceImpl {
 
         ConfigurationChangeDetector changeDetector = detectFixedPriceChanges(configuration, fixedPrice, existingSchedules);
 
-        if (changeDetector.hasEffectiveFromChanged()) {
-            handleEffectiveFromChangeForFixedPrice(configuration, fixedPrice, existingSchedules, changeDetector);
+        // As for a Recurring term: one path for a window edit, whichever end
+        // moved and in whichever direction.
+        if (changeDetector.hasEffectiveFromChanged() || changeDetector.hasEffectiveToChanged()) {
+            handleWindowChangeForFixedPrice(configuration, fixedPrice, existingSchedules, changeDetector);
         } else if (changeDetector.hasFrequencyChanged()) {
-            handleFrequencyChangeForFixedPrice(configuration, fixedPrice, existingSchedules, changeDetector);
+            replanFixedPriceOccurrences(configuration, existingSchedules, "frequency change");
         } else if (changeDetector.hasAmountChanged()) {
             handleAmountChangeForFixedPrice(configuration, fixedPrice, existingSchedules, changeDetector);
         } else {
-            handleEffectiveToChangeForFixedPrice(configuration, fixedPrice, existingSchedules);
+            replanFixedPriceOccurrences(configuration, existingSchedules, "configuration update");
         }
     }
 
@@ -1145,14 +1193,19 @@ public class BillingOccurrenceServiceImpl {
 
         ConfigurationChangeDetector changeDetector = detectRecurringChanges(configuration, recurring, existingSchedules);
 
-        if (changeDetector.hasEffectiveFromChanged()) {
-            handleEffectiveFromChangeForRecurring(configuration, recurring, existingSchedules, changeDetector);
+        // A term window edit is handled by one path whichever end moved and in
+        // whichever direction: a billing executive who pulls the start back to
+        // the real contract start, or pushes the end out, must get the periods
+        // of the whole new window, not only the part that happens to follow the
+        // occurrences already on file.
+        if (changeDetector.hasEffectiveFromChanged() || changeDetector.hasEffectiveToChanged()) {
+            handleTermWindowChangeForRecurring(configuration, recurring, existingSchedules, changeDetector);
         } else if (changeDetector.hasFrequencyChanged()) {
-            handleFrequencyChangeForRecurring(configuration, recurring, existingSchedules, changeDetector);
+            replanRecurringTerm(configuration, recurring, existingSchedules, "frequency change");
         } else if (changeDetector.hasAmountChanged()) {
             handleAmountChangeForRecurring(configuration, recurring, existingSchedules, changeDetector);
         } else {
-            handleEffectiveToChangeForRecurring(configuration, recurring, existingSchedules);
+            replanRecurringTerm(configuration, recurring, existingSchedules, "configuration update");
         }
     }
 
@@ -1510,6 +1563,25 @@ public class BillingOccurrenceServiceImpl {
             throw new GlobalExceptionHandler.ValidationException(
                     "Billing Occurrence " + billingScheduleId + " is inactive and cannot be billed.");
         }
+        /*
+         * Hard stop after manual deactivation, for every billing type.
+         *
+         * Deactivation (BillingConfigurationServiceImpl.deactivateBillingConfiguration) switches off only the
+         * SCHEDULED and TAX_PENDING occurrences; one already in TAX_CALCULATED keeps isActive = true, and the
+         * configuration stays APPROVED, so without this check that occurrence could still be invoiced and sent to
+         * the client after somebody stopped the billing setup. Milestone Plan already refused it
+         * (milestoneNotYetBillableReason); the rule now applies to Fixed Price, T&M and Retainer as well.
+         *
+         * The manuallyDeactivated flag is tested rather than billingStatus == INACTIVE because INACTIVE also means
+         * "approved but not started yet", and the stored status is only recalculated by a scheduler once a minute,
+         * so it can lag the calendar. The flag is set only by deactivation and never goes stale.
+         */
+        if (Boolean.TRUE.equals(configuration.getManuallyDeactivated())) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "Billing Configuration " + configuration.getBillingConfigurationId()
+                            + " has been deactivated, so Billing Occurrence " + billingScheduleId
+                            + " can no longer be billed.");
+        }
 
         BillingType billingType = configuration.getBillingType() == null ? null
                 : BillingConfigurationIntegrationImpl.toBillingTypeEnum(
@@ -1849,121 +1921,203 @@ public class BillingOccurrenceServiceImpl {
         return detector;
     }
 
-    private void handleEffectiveFromChangeForFixedPrice(
+    /**
+     * The Fixed Price counterpart of
+     * {@link #handleTermWindowChangeForRecurring}: either end of the billing
+     * window moved, in either direction, so the occurrences reconciliation may
+     * replace are retired and the schedule is generated again across the whole
+     * new window. The two guards carry the same meaning here, and are likewise
+     * evaluated before anything is retired.
+     */
+    private void handleWindowChangeForFixedPrice(
             BillingConfiguration configuration,
             BillingFixedPriceConfiguration fixedPrice,
             List<BillingSchedule> existingSchedules,
             ConfigurationChangeDetector detector) {
-        
+
         LocalDate newEffectiveFrom = detector.getNewEffectiveFrom();
-        LocalDate oldEffectiveFrom = detector.getOldEffectiveFrom();
-        
-        if (newEffectiveFrom == null || oldEffectiveFrom == null) {
-            log.warn("Cannot determine effective from change for configuration {}", configuration.getBillingConfigurationId());
+        LocalDate newEffectiveTo = detector.getNewEffectiveTo();
+
+        if (newEffectiveFrom == null || newEffectiveTo == null) {
+            log.warn("Cannot determine the new billing window for configuration {}",
+                    configuration.getBillingConfigurationId());
             return;
         }
-        
+
+        List<BillingSchedule> active = existingSchedules.stream()
+                .filter(s -> Boolean.TRUE.equals(s.getIsActive()))
+                .filter(s -> s.getPeriodStatus() != BillingPeriodStatus.CANCELLED)
+                .toList();
+
+        List<BillingSchedule> outsideNewWindow = active.stream()
+                .filter(s -> !isReplaceable(s))
+                .filter(s -> !Boolean.TRUE.equals(s.getIsInvoiced())
+                        && s.getPeriodStatus() != BillingPeriodStatus.INVOICED)
+                .filter(s -> s.getPeriodEndDate().isBefore(newEffectiveFrom)
+                        || s.getPeriodStartDate().isAfter(newEffectiveTo))
+                .toList();
+
+        if (!outsideNewWindow.isEmpty()) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "Cannot change Effective From to " + newEffectiveFrom
+                    + " and Effective To to " + newEffectiveTo
+                    + " because it conflicts with " + outsideNewWindow.size()
+                    + " processed billing occurrences that fall outside the new period. "
+                    + "Please resolve these occurrences first.");
+        }
+
+        // A One-Time contract is one obligation, and
+        // generateOneTimeFixedPriceOccurrence states its own, stricter rule for
+        // re-dating it; leave that error to say so.
+        BillingFrequencyMaster frequency = configuration.getBillingFrequency();
+        boolean oneTime = frequency != null && isOneTimeFrequency(frequency);
+
+        if (!oneTime) {
+            LocalDate earliestProcessedStart = active.stream()
+                    .filter(s -> s.getPeriodStatus() == BillingPeriodStatus.TAX_CALCULATED
+                            || s.getPeriodStatus() == BillingPeriodStatus.INVOICED)
+                    .map(BillingSchedule::getPeriodStartDate)
+                    .min(LocalDate::compareTo)
+                    .orElse(null);
+
+            if (earliestProcessedStart != null && newEffectiveFrom.isBefore(earliestProcessedStart)) {
+                throw new GlobalExceptionHandler.ValidationException(
+                        "Cannot move Effective From back to " + newEffectiveFrom
+                        + " because billing has already been processed from " + earliestProcessedStart
+                        + ". The periods before it cannot be generated. "
+                        + "Please resolve those occurrences first.");
+            }
+        }
+
+        replanFixedPriceOccurrences(configuration, existingSchedules,
+                "window change to " + newEffectiveFrom + " - " + newEffectiveTo);
+    }
+
+    /**
+     * Retires the configuration's replaceable occurrences and generates its
+     * Fixed Price schedule again. Shared by every reconciliation branch that
+     * re-plans rather than re-allocates in place.
+     */
+    private void replanFixedPriceOccurrences(
+            BillingConfiguration configuration,
+            List<BillingSchedule> existingSchedules,
+            String reason) {
+
         List<BillingSchedule> replaceable = existingSchedules.stream()
                 .filter(this::isReplaceable)
                 .toList();
-        
+
         if (!replaceable.isEmpty()) {
             retireReplaceableOccurrences(replaceable);
-            log.info("Retired {} unbilled occurrences for new effective from {} for Fixed Price configuration",
-                    replaceable.size(), newEffectiveFrom);
+            log.info("Retired {} unbilled occurrences of Fixed Price configuration {} for {}",
+                    replaceable.size(), configuration.getBillingConfigurationId(), reason);
         }
-        
-        List<BillingSchedule> taxPendingOrCalculatedBeforeNewStart = existingSchedules.stream()
-                .filter(s -> s.getPeriodStatus() == BillingPeriodStatus.TAX_PENDING ||
-                           s.getPeriodStatus() == BillingPeriodStatus.TAX_CALCULATED)
-                .filter(s -> s.getPeriodEndDate().isBefore(newEffectiveFrom))
-                .toList();
-        
-        if (!taxPendingOrCalculatedBeforeNewStart.isEmpty()) {
-            throw new GlobalExceptionHandler.ValidationException(
-                    "Cannot change Effective From to " + newEffectiveFrom + 
-                    " because it conflicts with " + taxPendingOrCalculatedBeforeNewStart.size() +
-                    " processed billing occurrences. Please resolve these occurrences first.");
-        }
-        
+
         generateOccurrencesForFixedPrice(configuration.getBillingConfigurationId());
     }
 
-    private void handleEffectiveFromChangeForRecurring(
+    /**
+     * Re-plans a Recurring term whose window moved - either end, in either
+     * direction. The occurrences reconciliation may replace are retired and
+     * the term is generated again across the whole new window, so pulling the
+     * start back adds the earlier periods instead of leaving the term starting
+     * where the superseded plan happened to start.
+     *
+     * <p>Both guards are evaluated before anything is retired, and both read
+     * the term's immovable occurrences - the billed ones, and a due occurrence
+     * whose tax is already calculated. The superseded guard counted every
+     * TAX_PENDING occurrence, including the ones {@link #isReplaceable} had
+     * just retired a few lines above, so moving a start date forward past a
+     * due-but-untaxed period was refused although reconciliation was willing
+     * to re-plan it.</p>
+     */
+    private void handleTermWindowChangeForRecurring(
             BillingConfiguration configuration,
             BillingRecurringConfiguration recurring,
             List<BillingSchedule> existingSchedules,
             ConfigurationChangeDetector detector) {
-        
+
         LocalDate newEffectiveFrom = detector.getNewEffectiveFrom();
-        LocalDate oldEffectiveFrom = detector.getOldEffectiveFrom();
-        
-        if (newEffectiveFrom == null || oldEffectiveFrom == null) {
-            log.warn("Cannot determine effective from change for configuration {}", configuration.getBillingConfigurationId());
+        LocalDate newEffectiveTo = detector.getNewEffectiveTo();
+
+        if (newEffectiveFrom == null || newEffectiveTo == null) {
+            log.warn("Cannot determine the new term window for configuration {}",
+                    configuration.getBillingConfigurationId());
             return;
         }
-        
-        List<BillingSchedule> replaceable = existingSchedules.stream()
-                .filter(this::isReplaceable)
+
+        List<BillingSchedule> active = existingSchedules.stream()
+                .filter(s -> Boolean.TRUE.equals(s.getIsActive()))
+                .filter(s -> s.getPeriodStatus() != BillingPeriodStatus.CANCELLED)
                 .toList();
-        
-        if (!replaceable.isEmpty()) {
-            retireReplaceableOccurrences(replaceable);
-            log.info("Retired {} unbilled occurrences for new effective from {} for Recurring configuration",
-                    replaceable.size(), newEffectiveFrom);
-        }
-        
-        List<BillingSchedule> taxPendingOrCalculatedBeforeNewStart = existingSchedules.stream()
-                .filter(s -> s.getPeriodStatus() == BillingPeriodStatus.TAX_PENDING ||
-                           s.getPeriodStatus() == BillingPeriodStatus.TAX_CALCULATED)
-                .filter(s -> s.getPeriodEndDate().isBefore(newEffectiveFrom))
+
+        // Tax work that is under way and not yet invoiced: reconciliation
+        // cannot re-plan it, and leaving it outside the term would orphan it.
+        // An invoiced occurrence is settled history and is kept as it is, so
+        // it never blocks the edit - the rule the superseded guard applied.
+        List<BillingSchedule> taxInFlight = active.stream()
+                .filter(s -> !isReplaceable(s))
+                .filter(s -> !Boolean.TRUE.equals(s.getIsInvoiced())
+                        && s.getPeriodStatus() != BillingPeriodStatus.INVOICED)
                 .toList();
-        
-        if (!taxPendingOrCalculatedBeforeNewStart.isEmpty()) {
+
+        List<BillingSchedule> outsideNewWindow = taxInFlight.stream()
+                .filter(s -> s.getPeriodEndDate().isBefore(newEffectiveFrom)
+                        || s.getPeriodStartDate().isAfter(newEffectiveTo))
+                .toList();
+
+        if (!outsideNewWindow.isEmpty()) {
             throw new GlobalExceptionHandler.ValidationException(
-                    "Cannot change Effective From to " + newEffectiveFrom + 
-                    " because it conflicts with " + taxPendingOrCalculatedBeforeNewStart.size() +
-                    " processed billing occurrences. Please resolve these occurrences first.");
+                    "Cannot change the Recurring term to " + newEffectiveFrom + " - " + newEffectiveTo
+                    + " because it conflicts with " + outsideNewWindow.size()
+                    + " processed billing occurrences that fall outside it. "
+                    + "Please resolve these occurrences first.");
         }
-        
-        generateRecurringTerm(configuration, recurring);
+
+        // Generation resumes after the last processed period (see
+        // generateRecurringOccurrences), so periods before one can never be
+        // created. Refuse that edit rather than accept the earlier start date
+        // and silently bill none of the time it adds.
+        LocalDate earliestProcessedStart = active.stream()
+                .filter(s -> s.getPeriodStatus() == BillingPeriodStatus.TAX_CALCULATED
+                        || s.getPeriodStatus() == BillingPeriodStatus.INVOICED)
+                .map(BillingSchedule::getPeriodStartDate)
+                .min(LocalDate::compareTo)
+                .orElse(null);
+
+        if (earliestProcessedStart != null && newEffectiveFrom.isBefore(earliestProcessedStart)) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "Cannot move the Recurring start date back to " + newEffectiveFrom
+                    + " because billing has already been processed from " + earliestProcessedStart
+                    + ". The periods before it cannot be generated. "
+                    + "Please resolve those occurrences first.");
+        }
+
+        replanRecurringTerm(configuration, recurring, existingSchedules,
+                "term window change to " + newEffectiveFrom + " - " + newEffectiveTo);
     }
 
-    private void handleFrequencyChangeForFixedPrice(
-            BillingConfiguration configuration,
-            BillingFixedPriceConfiguration fixedPrice,
-            List<BillingSchedule> existingSchedules,
-            ConfigurationChangeDetector detector) {
-        
-        List<BillingSchedule> replaceable = existingSchedules.stream()
-                .filter(this::isReplaceable)
-                .toList();
-        
-        if (!replaceable.isEmpty()) {
-            retireReplaceableOccurrences(replaceable);
-            log.info("Retired {} unbilled occurrences for frequency change in Fixed Price configuration",
-                    replaceable.size());
-        }
-        
-        generateOccurrencesForFixedPrice(configuration.getBillingConfigurationId());
-    }
-
-    private void handleFrequencyChangeForRecurring(
+    /**
+     * Retires the Recurring term's replaceable occurrences and generates the
+     * term again from its current configuration. Shared by every reconciliation
+     * branch that re-plans rather than re-allocates in place.
+     */
+    private void replanRecurringTerm(
             BillingConfiguration configuration,
             BillingRecurringConfiguration recurring,
             List<BillingSchedule> existingSchedules,
-            ConfigurationChangeDetector detector) {
-        
+            String reason) {
+
         List<BillingSchedule> replaceable = existingSchedules.stream()
                 .filter(this::isReplaceable)
                 .toList();
-        
+
         if (!replaceable.isEmpty()) {
             retireReplaceableOccurrences(replaceable);
-            log.info("Retired {} unbilled occurrences for frequency change in Recurring configuration",
-                    replaceable.size());
+            log.info("Retired {} unbilled occurrences of Recurring configuration {} for {}",
+                    replaceable.size(), recurring.getRecurringConfigurationId(), reason);
         }
-        
+
         generateRecurringTerm(configuration, recurring);
     }
 
@@ -2177,42 +2331,6 @@ public class BillingOccurrenceServiceImpl {
         }
         billingScheduleRepository.saveAll(occurrences);
         billingScheduleRepository.flush();
-    }
-
-    private void handleEffectiveToChangeForFixedPrice(
-            BillingConfiguration configuration,
-            BillingFixedPriceConfiguration fixedPrice,
-            List<BillingSchedule> existingSchedules) {
-        
-        List<BillingSchedule> replaceable = existingSchedules.stream()
-                .filter(this::isReplaceable)
-                .toList();
-        
-        if (!replaceable.isEmpty()) {
-            retireReplaceableOccurrences(replaceable);
-            log.info("Retired {} unbilled occurrences for Effective To change in Fixed Price configuration",
-                    replaceable.size());
-        }
-        
-        generateOccurrencesForFixedPrice(configuration.getBillingConfigurationId());
-    }
-
-    private void handleEffectiveToChangeForRecurring(
-            BillingConfiguration configuration,
-            BillingRecurringConfiguration recurring,
-            List<BillingSchedule> existingSchedules) {
-        
-        List<BillingSchedule> replaceable = existingSchedules.stream()
-                .filter(this::isReplaceable)
-                .toList();
-        
-        if (!replaceable.isEmpty()) {
-            retireReplaceableOccurrences(replaceable);
-            log.info("Retired {} unbilled occurrences for Effective To change in Recurring configuration",
-                    replaceable.size());
-        }
-        
-        generateRecurringTerm(configuration, recurring);
     }
 
     private void reconcileMilestonePlanOccurrences(BillingConfiguration configuration) {

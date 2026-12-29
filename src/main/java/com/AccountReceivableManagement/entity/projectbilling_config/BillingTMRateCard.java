@@ -61,6 +61,15 @@ public class BillingTMRateCard{
     @Column(name = "is_active")
     private Boolean isActive;
 
+    /**
+     * Editing a rate card is a close-and-replace: this row is deactivated and a new one carries the new
+     * values. This is that new row's id, so a client still holding this card's id - a wizard that has not
+     * refreshed its list since the edit - is still served instead of being told the card does not exist.
+     * Null on an active card, and on one that was deleted rather than replaced.
+     */
+    @Column(name = "superseded_by_rate_card_id")
+    private UUID supersededByRateCardId;
+
     @Column(name = "created_at")
     private LocalDateTime createdAt;
 

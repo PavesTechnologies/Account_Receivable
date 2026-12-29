@@ -11,6 +11,7 @@ import com.AccountReceivableManagement.service_interface.projectbilling_config.B
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -60,6 +61,12 @@ class BillingOccurrenceServiceImplTest {
 
     @Mock
     private BillingPaymentEntryRepository billingPaymentEntryRepository;
+
+    // Without this the field is injected as null and every test whose
+    // reconciliation runs to completion fails on requeueFailedRunsOfOccurrences.
+    @Mock
+    private com.AccountReceivableManagement.repo.automatic_billing.AutomaticBillingRunRepository
+            automaticBillingRunRepository;
 
     @InjectMocks
     private BillingOccurrenceServiceImpl billingOccurrenceService;
@@ -165,24 +172,26 @@ class BillingOccurrenceServiceImplTest {
                 .thenReturn(Optional.of(billingConfiguration));
         when(billingFixedPriceRepository.findByBillingConfigurationAndIsActiveTrue(billingConfiguration))
                 .thenReturn(Optional.of(fixedPriceConfig));
-        when(billingScheduleRepository.existsByBillingConfigurationAndPeriodStartDateAndPeriodEndDateAndIsActiveTrue(
-                billingConfiguration, LocalDate.of(2026, 9, 1), LocalDate.of(2026, 9, 30)))
-                .thenReturn(false);
 
         billingOccurrenceService.generateOccurrencesForFixedPrice(billingConfigId);
 
-        verify(billingScheduleRepository).save(argThat(schedule ->
-                schedule.getPeriodNumber() == 1 &&
-                        schedule.getPeriodStartDate().equals(LocalDate.of(2026, 9, 1)) &&
-                        schedule.getPeriodEndDate().equals(LocalDate.of(2026, 9, 30)) &&
-                        schedule.getBillingDate().equals(LocalDate.of(2026, 9, 30)) &&
-                        schedule.getBillingAmount().compareTo(new BigDecimal("10000")) == 0 &&
-                        schedule.getPeriodStatus() == BillingPeriodStatus.SCHEDULED &&
-                        schedule.getTaxStatus() == BillingPeriodStatus.PENDING &&
-                        !schedule.getIsPartialPeriod()
-        ));
+        assertThat(savedOccurrences()).singleElement().satisfies(schedule -> {
+            assertThat(schedule.getPeriodNumber()).isEqualTo(1);
+            assertThat(schedule.getPeriodStartDate()).isEqualTo(LocalDate.of(2026, 9, 1));
+            assertThat(schedule.getPeriodEndDate()).isEqualTo(LocalDate.of(2026, 9, 30));
+            assertThat(schedule.getBillingDate()).isEqualTo(LocalDate.of(2026, 9, 30));
+            assertThat(schedule.getBillingAmount()).isEqualByComparingTo(new BigDecimal("10000"));
+            assertThat(schedule.getPeriodStatus()).isEqualTo(BillingPeriodStatus.SCHEDULED);
+            assertThat(schedule.getTaxStatus()).isEqualTo(BillingPeriodStatus.PENDING);
+            assertThat(schedule.getIsPartialPeriod()).isFalse();
+        });
     }
 
+    /**
+     * Duplicate prevention is per period: an active occurrence already
+     * covering the period is left alone and nothing is written (see
+     * persistOccurrencesIdempotently).
+     */
     @Test
     void generateOccurrencesForFixedPrice_OneTime_DuplicatePrevention() {
         billingConfiguration.setBillingFrequency(oneTimeFrequency);
@@ -191,12 +200,20 @@ class BillingOccurrenceServiceImplTest {
                 .thenReturn(Optional.of(billingConfiguration));
         when(billingFixedPriceRepository.findByBillingConfigurationAndIsActiveTrue(billingConfiguration))
                 .thenReturn(Optional.of(fixedPriceConfig));
-        when(billingScheduleRepository.existsByBillingConfigurationAndPeriodStartDateAndPeriodEndDateAndIsActiveTrue(
+        when(billingScheduleRepository.findByBillingConfigurationAndPeriodStartDateAndPeriodEndDate(
                 billingConfiguration, LocalDate.of(2026, 9, 1), LocalDate.of(2026, 9, 30)))
-                .thenReturn(true);
+                .thenReturn(Optional.of(BillingSchedule.builder()
+                        .billingScheduleId(UUID.randomUUID())
+                        .periodNumber(1)
+                        .periodStartDate(LocalDate.of(2026, 9, 1))
+                        .periodEndDate(LocalDate.of(2026, 9, 30))
+                        .periodStatus(BillingPeriodStatus.SCHEDULED)
+                        .isActive(true)
+                        .build()));
 
         billingOccurrenceService.generateOccurrencesForFixedPrice(billingConfigId);
 
+        verify(billingScheduleRepository, never()).saveAll(any());
         verify(billingScheduleRepository, never()).save(any());
     }
 
@@ -212,44 +229,34 @@ class BillingOccurrenceServiceImplTest {
 
         when(billingConfigurationRepository.findById(billingConfigId))
                 .thenReturn(Optional.of(billingConfiguration));
-        when(billingRecurringConfigurationRepository.findByBillingConfigurationAndIsActiveTrue(billingConfiguration))
-                .thenReturn(Optional.of(recurringConfig));
+        when(billingRecurringConfigurationRepository.findAllByBillingConfigurationAndIsActiveTrue(billingConfiguration))
+                .thenReturn(List.of(recurringConfig));
         when(billingScheduleRepository.findByRecurringConfigurationAndIsActiveTrueOrderByPeriodNumberAsc(recurringConfig))
                 .thenReturn(new ArrayList<>());
 
         billingOccurrenceService.generateOccurrencesForRecurring(billingConfigId);
 
-        verify(billingScheduleRepository, times(4)).saveAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            if (scheduleList.size() != 4) return false;
-
-            // Sep: 2026-09-01 → 2026-09-30
-            BillingSchedule sep = scheduleList.get(0);
-            if (!sep.getPeriodStartDate().equals(LocalDate.of(2026, 9, 1))) return false;
-            if (!sep.getPeriodEndDate().equals(LocalDate.of(2026, 9, 30))) return false;
-            if (!sep.getBillingDate().equals(LocalDate.of(2026, 9, 30))) return false;
-
-            // Oct: 2026-10-01 → 2026-10-31
-            BillingSchedule oct = scheduleList.get(1);
-            if (!oct.getPeriodStartDate().equals(LocalDate.of(2026, 10, 1))) return false;
-            if (!oct.getPeriodEndDate().equals(LocalDate.of(2026, 10, 31))) return false;
-            if (!oct.getBillingDate().equals(LocalDate.of(2026, 10, 31))) return false;
-
-            // Nov: 2026-11-01 → 2026-11-30
-            BillingSchedule nov = scheduleList.get(2);
-            if (!nov.getPeriodStartDate().equals(LocalDate.of(2026, 11, 1))) return false;
-            if (!nov.getPeriodEndDate().equals(LocalDate.of(2026, 11, 30))) return false;
-            if (!nov.getBillingDate().equals(LocalDate.of(2026, 11, 30))) return false;
-
-            // Dec: 2026-12-01 → 2026-12-31
-            BillingSchedule dec = scheduleList.get(3);
-            if (!dec.getPeriodStartDate().equals(LocalDate.of(2026, 12, 1))) return false;
-            if (!dec.getPeriodEndDate().equals(LocalDate.of(2026, 12, 31))) return false;
-            if (!dec.getBillingDate().equals(LocalDate.of(2026, 12, 31))) return false;
-
-            return true;
-        }));
+        assertThat(savedOccurrences()).satisfiesExactly(
+                sep -> {
+                    assertThat(sep.getPeriodStartDate()).isEqualTo(LocalDate.of(2026, 9, 1));
+                    assertThat(sep.getPeriodEndDate()).isEqualTo(LocalDate.of(2026, 9, 30));
+                    assertThat(sep.getBillingDate()).isEqualTo(LocalDate.of(2026, 9, 30));
+                },
+                oct -> {
+                    assertThat(oct.getPeriodStartDate()).isEqualTo(LocalDate.of(2026, 10, 1));
+                    assertThat(oct.getPeriodEndDate()).isEqualTo(LocalDate.of(2026, 10, 31));
+                    assertThat(oct.getBillingDate()).isEqualTo(LocalDate.of(2026, 10, 31));
+                },
+                nov -> {
+                    assertThat(nov.getPeriodStartDate()).isEqualTo(LocalDate.of(2026, 11, 1));
+                    assertThat(nov.getPeriodEndDate()).isEqualTo(LocalDate.of(2026, 11, 30));
+                    assertThat(nov.getBillingDate()).isEqualTo(LocalDate.of(2026, 11, 30));
+                },
+                dec -> {
+                    assertThat(dec.getPeriodStartDate()).isEqualTo(LocalDate.of(2026, 12, 1));
+                    assertThat(dec.getPeriodEndDate()).isEqualTo(LocalDate.of(2026, 12, 31));
+                    assertThat(dec.getBillingDate()).isEqualTo(LocalDate.of(2026, 12, 31));
+                });
     }
 
     // =========================================================
@@ -265,25 +272,17 @@ class BillingOccurrenceServiceImplTest {
 
         when(billingConfigurationRepository.findById(billingConfigId))
                 .thenReturn(Optional.of(billingConfiguration));
-        when(billingRecurringConfigurationRepository.findByBillingConfigurationAndIsActiveTrue(billingConfiguration))
-                .thenReturn(Optional.of(recurringConfig));
+        when(billingRecurringConfigurationRepository.findAllByBillingConfigurationAndIsActiveTrue(billingConfiguration))
+                .thenReturn(List.of(recurringConfig));
         when(billingScheduleRepository.findByRecurringConfigurationAndIsActiveTrueOrderByPeriodNumberAsc(recurringConfig))
                 .thenReturn(new ArrayList<>());
 
         billingOccurrenceService.generateOccurrencesForRecurring(billingConfigId);
 
-        verify(billingScheduleRepository).saveAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            if (scheduleList.size() != 3) return false;
-
-            // Final period should be partial and end on 2026-11-15
-            BillingSchedule finalPeriod = scheduleList.get(2);
-            if (!finalPeriod.getPeriodEndDate().equals(LocalDate.of(2026, 11, 15))) return false;
-            if (!finalPeriod.getIsPartialPeriod()) return false;
-
-            return true;
-        }));
+        List<BillingSchedule> saved = savedOccurrences();
+        assertThat(saved).hasSize(3);
+        assertThat(saved.get(2).getPeriodEndDate()).isEqualTo(LocalDate.of(2026, 11, 15));
+        assertThat(saved.get(2).getIsPartialPeriod()).isTrue();
     }
 
     // =========================================================
@@ -357,17 +356,12 @@ class BillingOccurrenceServiceImplTest {
 
         billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
 
-        verify(billingScheduleRepository).deleteAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            return scheduleList.stream().allMatch(s -> s.getPeriodStatus() == BillingPeriodStatus.SCHEDULED);
-        }));
-
-        verify(billingScheduleRepository).saveAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            return scheduleList.size() > 0;
-        }));
+        // The billed period is kept, and the extension is generated out to the
+        // new end date.
+        assertThat(retired(existingSchedules)).isEmpty();
+        assertThat(savedOccurrences())
+                .isNotEmpty()
+                .anySatisfy(s -> assertThat(s.getPeriodEndDate()).isEqualTo(LocalDate.of(2027, 1, 31)));
     }
 
     // =========================================================
@@ -414,12 +408,10 @@ class BillingOccurrenceServiceImplTest {
 
         billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
 
-        verify(billingScheduleRepository).deleteAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            return scheduleList.size() == 2 &&
-                    scheduleList.stream().allMatch(s -> s.getPeriodStatus() == BillingPeriodStatus.SCHEDULED);
-        }));
+        // Both unbilled periods are retired; the billed one is kept.
+        assertThat(retired(existingSchedules))
+                .hasSize(2)
+                .allSatisfy(s -> assertThat(s.getPeriodStatus()).isEqualTo(BillingPeriodStatus.SCHEDULED));
     }
 
     @Test
@@ -454,17 +446,18 @@ class BillingOccurrenceServiceImplTest {
 
         billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
 
-        verify(billingScheduleRepository).deleteAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            return scheduleList.isEmpty();
-        }));
+        assertThat(retired(existingSchedules)).isEmpty();
     }
 
     // =========================================================
     // SCENARIO 11: DUPLICATE PREVENTION
     // =========================================================
 
+    /**
+     * A second generation for the same period writes nothing: the first call's
+     * occurrence is found and left alone, so no duplicate reaches the database
+     * constraint.
+     */
     @Test
     void generateOccurrencesForFixedPrice_ConcurrentRequests_DatabaseConstraintPreventsDuplicates() {
         billingConfiguration.setBillingFrequency(oneTimeFrequency);
@@ -473,51 +466,64 @@ class BillingOccurrenceServiceImplTest {
                 .thenReturn(Optional.of(billingConfiguration));
         when(billingFixedPriceRepository.findByBillingConfigurationAndIsActiveTrue(billingConfiguration))
                 .thenReturn(Optional.of(fixedPriceConfig));
-        when(billingScheduleRepository.existsByBillingConfigurationAndPeriodStartDateAndPeriodEndDateAndIsActiveTrue(
+        when(billingScheduleRepository.findByBillingConfigurationAndPeriodStartDateAndPeriodEndDate(
                 billingConfiguration, LocalDate.of(2026, 9, 1), LocalDate.of(2026, 9, 30)))
-                .thenReturn(false)
-                .thenReturn(false);
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(BillingSchedule.builder()
+                        .billingScheduleId(UUID.randomUUID())
+                        .periodNumber(1)
+                        .periodStartDate(LocalDate.of(2026, 9, 1))
+                        .periodEndDate(LocalDate.of(2026, 9, 30))
+                        .periodStatus(BillingPeriodStatus.SCHEDULED)
+                        .isActive(true)
+                        .build()));
 
         billingOccurrenceService.generateOccurrencesForFixedPrice(billingConfigId);
         billingOccurrenceService.generateOccurrencesForFixedPrice(billingConfigId);
 
-        verify(billingScheduleRepository, times(2)).save(any(BillingSchedule.class));
+        verify(billingScheduleRepository, times(1)).saveAll(any());
+        assertThat(savedOccurrences()).hasSize(1);
     }
 
     // =========================================================
     // SCENARIO 12: SCHEDULER
     // =========================================================
 
+    /**
+     * Selection is on billing date on or before today, and each due occurrence
+     * is transitioned in its own transaction so one failure cannot stop the
+     * rest (BillingOccurrenceTransactionService).
+     */
     @Test
     void transitionScheduledToTaxPending_UsesBillingDateBeforeOrEqual() {
-        LocalDate today = LocalDate.of(2026, 9, 30);
+        LocalDate today = LocalDate.now();
 
         List<BillingSchedule> scheduledOccurrences = new ArrayList<>();
         scheduledOccurrences.add(BillingSchedule.builder()
                 .billingScheduleId(UUID.randomUUID())
-                .billingDate(LocalDate.of(2026, 9, 29))
+                .billingDate(today.minusDays(1))
                 .periodStatus(BillingPeriodStatus.SCHEDULED)
                 .taxStatus(BillingPeriodStatus.PENDING)
                 .isActive(true)
                 .build());
         scheduledOccurrences.add(BillingSchedule.builder()
                 .billingScheduleId(UUID.randomUUID())
-                .billingDate(LocalDate.of(2026, 9, 30))
+                .billingDate(today)
                 .periodStatus(BillingPeriodStatus.SCHEDULED)
                 .taxStatus(BillingPeriodStatus.PENDING)
                 .isActive(true)
                 .build());
 
-        when(billingScheduleRepository.findByBillingDateBeforeAndTaxStatusAndIsActiveTrue(
-                today.plusDays(1), BillingPeriodStatus.PENDING))
+        when(billingScheduleRepository.findByBillingDateLessThanEqualAndPeriodStatusAndTaxStatusAndIsActiveTrue(
+                today, BillingPeriodStatus.SCHEDULED, BillingPeriodStatus.PENDING))
                 .thenReturn(scheduledOccurrences);
 
         billingOccurrenceService.transitionScheduledToTaxPending();
 
-        verify(billingScheduleRepository, times(2)).save(argThat(schedule ->
-                schedule.getPeriodStatus() == BillingPeriodStatus.TAX_PENDING &&
-                        schedule.getTaxStatus() == BillingPeriodStatus.TAX_PENDING
-        ));
+        verify(billingOccurrenceTransactionService)
+                .transitionSingleOccurrenceToTaxPending(scheduledOccurrences.get(0));
+        verify(billingOccurrenceTransactionService)
+                .transitionSingleOccurrenceToTaxPending(scheduledOccurrences.get(1));
     }
 
     // =========================================================
@@ -579,8 +585,8 @@ class BillingOccurrenceServiceImplTest {
 
         when(billingConfigurationRepository.findById(billingConfigId))
                 .thenReturn(Optional.of(billingConfiguration));
-        when(billingRecurringConfigurationRepository.findByBillingConfigurationAndIsActiveTrue(billingConfiguration))
-                .thenReturn(Optional.of(recurringConfig));
+        when(billingRecurringConfigurationRepository.findAllByBillingConfigurationAndIsActiveTrue(billingConfiguration))
+                .thenReturn(List.of(recurringConfig));
 
         assertThatThrownBy(() -> billingOccurrenceService.generateOccurrencesForRecurring(billingConfigId))
                 .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
@@ -597,14 +603,14 @@ class BillingOccurrenceServiceImplTest {
                 .hasMessageContaining("Billing Configuration not found");
     }
 
+    // Approval is validated before the contract is read, so neither of these
+    // needs its Fixed Price / Recurring record stubbed.
     @Test
     void generateOccurrencesForFixedPrice_NotApproved_ThrowsException() {
         billingConfiguration.setApprovalStatus(ApprovalStatus.DRAFT);
 
         when(billingConfigurationRepository.findById(billingConfigId))
                 .thenReturn(Optional.of(billingConfiguration));
-        when(billingFixedPriceRepository.findByBillingConfigurationAndIsActiveTrue(billingConfiguration))
-                .thenReturn(Optional.of(fixedPriceConfig));
 
         assertThatThrownBy(() -> billingOccurrenceService.generateOccurrencesForFixedPrice(billingConfigId))
                 .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
@@ -617,8 +623,6 @@ class BillingOccurrenceServiceImplTest {
 
         when(billingConfigurationRepository.findById(billingConfigId))
                 .thenReturn(Optional.of(billingConfiguration));
-        when(billingRecurringConfigurationRepository.findByBillingConfigurationAndIsActiveTrue(billingConfiguration))
-                .thenReturn(Optional.of(recurringConfig));
 
         assertThatThrownBy(() -> billingOccurrenceService.generateOccurrencesForRecurring(billingConfigId))
                 .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
@@ -642,9 +646,11 @@ class BillingOccurrenceServiceImplTest {
         when(billingConfigurationRepository.findById(billingConfigId))
                 .thenReturn(Optional.empty());
 
-        billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
+        assertThatThrownBy(() -> billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId))
+                .isInstanceOf(GlobalExceptionHandler.ResourceNotFoundException.class)
+                .hasMessageContaining("Billing Configuration not found");
 
-        verify(billingScheduleRepository, never()).deleteAll(any());
+        verify(billingScheduleRepository, never()).saveAll(any());
     }
 
     @Test
@@ -776,18 +782,22 @@ class BillingOccurrenceServiceImplTest {
 
         billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
 
-        verify(billingScheduleRepository).deleteAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            return scheduleList.size() == 1 &&
-                    scheduleList.stream().allMatch(s -> s.getPeriodStatus() == BillingPeriodStatus.SCHEDULED);
-        }));
+        // The invoiced period is kept; only the unbilled one is retired and
+        // re-planned.
+        assertThat(retired(existingSchedules))
+                .singleElement()
+                .satisfies(s -> assertThat(s.getPeriodStatus()).isEqualTo(BillingPeriodStatus.SCHEDULED));
     }
 
+    /**
+     * Tax calculated for a period that the new window excludes is work that
+     * would be orphaned, so the edit is refused and nothing is retired.
+     */
     @Test
     void reconcileFixedPriceOccurrences_ChangeEffectiveFrom_PreservesHistorical() {
         billingConfiguration.setBillingFrequency(monthlyFrequency);
         fixedPriceConfig.setEffectiveFrom(LocalDate.of(2026, 10, 1));
+        fixedPriceConfig.setEffectiveTo(LocalDate.of(2026, 12, 31));
 
         List<BillingSchedule> existingSchedules = new ArrayList<>();
         existingSchedules.add(BillingSchedule.builder()
@@ -815,13 +825,11 @@ class BillingOccurrenceServiceImplTest {
         when(billingScheduleRepository.findByBillingConfigurationAndIsActiveTrueOrderByPeriodNumberAsc(billingConfiguration))
                 .thenReturn(existingSchedules);
 
-        billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
+        assertThatThrownBy(() -> billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("processed billing occurrences that fall outside the new period");
 
-        verify(billingScheduleRepository).deleteAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            return scheduleList.isEmpty();
-        }));
+        assertThat(retired(existingSchedules)).isEmpty();
     }
 
     // =========================================================
@@ -868,18 +876,19 @@ class BillingOccurrenceServiceImplTest {
 
         billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
 
-        verify(billingScheduleRepository).deleteAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            return scheduleList.size() == 1 &&
-                    scheduleList.stream().allMatch(s -> s.getPeriodStatus() == BillingPeriodStatus.SCHEDULED);
-        }));
+        assertThat(retired(existingSchedules))
+                .singleElement()
+                .satisfies(s -> assertThat(s.getPeriodStatus()).isEqualTo(BillingPeriodStatus.SCHEDULED));
     }
 
     // =========================================================
     // SCENARIO 10: AMOUNT CHANGE
     // =========================================================
 
+    /**
+     * Regenerating over a period an active occurrence already covers writes
+     * nothing, so a re-run never restates an amount that is already in place.
+     */
     @Test
     void amountChange_Scheduled_OccurrenceAmountUpdates() {
         billingConfiguration.setBillingFrequency(oneTimeFrequency);
@@ -888,15 +897,29 @@ class BillingOccurrenceServiceImplTest {
                 .thenReturn(Optional.of(billingConfiguration));
         when(billingFixedPriceRepository.findByBillingConfigurationAndIsActiveTrue(billingConfiguration))
                 .thenReturn(Optional.of(fixedPriceConfig));
-        when(billingScheduleRepository.existsByBillingConfigurationAndPeriodStartDateAndPeriodEndDateAndIsActiveTrue(
+        when(billingScheduleRepository.findByBillingConfigurationAndPeriodStartDateAndPeriodEndDate(
                 billingConfiguration, LocalDate.of(2026, 9, 1), LocalDate.of(2026, 9, 30)))
-                .thenReturn(true);
+                .thenReturn(Optional.of(BillingSchedule.builder()
+                        .billingScheduleId(UUID.randomUUID())
+                        .periodNumber(1)
+                        .periodStartDate(LocalDate.of(2026, 9, 1))
+                        .periodEndDate(LocalDate.of(2026, 9, 30))
+                        .periodStatus(BillingPeriodStatus.SCHEDULED)
+                        .billingAmount(new BigDecimal("10000"))
+                        .isActive(true)
+                        .build()));
 
         billingOccurrenceService.generateOccurrencesForFixedPrice(billingConfigId);
 
+        verify(billingScheduleRepository, never()).saveAll(any());
         verify(billingScheduleRepository, never()).save(any());
     }
 
+    /**
+     * A TAX_PENDING occurrence is not a processed one: its tax has not been
+     * calculated, so regeneration is free to re-plan it and nothing has to be
+     * recalculated automatically.
+     */
     @Test
     void amountChange_TaxPending_NoAutomaticRecalculation() {
         List<BillingSchedule> existingSchedules = new ArrayList<>();
@@ -909,15 +932,13 @@ class BillingOccurrenceServiceImplTest {
                 .isActive(true)
                 .build());
 
-        when(billingScheduleRepository.findByBillingConfigurationAndIsActiveTrueOrderByPeriodNumberAsc(billingConfiguration))
-                .thenReturn(existingSchedules);
-
         List<BillingSchedule> processedSchedules = existingSchedules.stream()
                 .filter(s -> s.getPeriodStatus() == BillingPeriodStatus.TAX_CALCULATED ||
                         s.getPeriodStatus() == BillingPeriodStatus.INVOICED)
                 .toList();
 
         assertThat(processedSchedules).isEmpty();
+        verifyNoInteractions(taxCalculationService);
     }
 
     // =========================================================
@@ -1134,8 +1155,16 @@ class BillingOccurrenceServiceImplTest {
         BillingMilestonePlan plan = milestonePlan();
         LocalDate date = LocalDate.of(2026, 10, 15);
         BillingPaymentEntry entry = paymentEntry(plan, 1, date, "5000");
+        // The occurrence already matches its payment entry (sequence, billing
+        // date and amount), so reconciliation leaves it alone - the point of
+        // the test. Without those fields it looks changed and is re-planned.
         BillingSchedule taxPending = BillingSchedule.builder()
                 .isActive(true)
+                .periodNumber(1)
+                .periodStartDate(date)
+                .periodEndDate(date)
+                .billingDate(date)
+                .billingAmount(new BigDecimal("5000"))
                 .periodStatus(BillingPeriodStatus.TAX_PENDING)
                 .build();
 
@@ -1151,7 +1180,7 @@ class BillingOccurrenceServiceImplTest {
 
         billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
 
-        verify(billingScheduleRepository, never()).deleteAll(any());
+        assertThat(retired(List.of(taxPending))).isEmpty();
         verify(billingScheduleRepository, never()).saveAll(any());
     }
 
@@ -1223,16 +1252,54 @@ class BillingOccurrenceServiceImplTest {
 
         billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
 
-        verify(billingScheduleRepository).deleteAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            return scheduleList.size() == 1 &&
-                    scheduleList.stream().allMatch(s -> s.getPeriodStatus() == BillingPeriodStatus.SCHEDULED);
-        }));
+        // The invoiced period before the new start is kept; the unbilled one
+        // is retired and re-planned.
+        assertThat(retired(existingSchedules))
+                .singleElement()
+                .satisfies(s -> assertThat(s.getPeriodStatus()).isEqualTo(BillingPeriodStatus.SCHEDULED));
     }
 
+    /**
+     * Nothing is billed yet, so pulling Effective From back really does add
+     * the earlier periods - the schedule starts at the new date rather than
+     * where the superseded plan happened to start.
+     */
     @Test
     void effectiveFromChange_MovedEarlier_GeneratesMissingPeriods() {
+        billingConfiguration.setBillingFrequency(monthlyFrequency);
+        fixedPriceConfig.setEffectiveFrom(LocalDate.of(2026, 8, 1));
+        fixedPriceConfig.setEffectiveTo(LocalDate.of(2026, 12, 31));
+
+        List<BillingSchedule> existingSchedules = new ArrayList<>();
+        existingSchedules.add(BillingSchedule.builder()
+                .billingScheduleId(UUID.randomUUID())
+                .periodNumber(1)
+                .periodStartDate(LocalDate.of(2026, 9, 1))
+                .periodEndDate(LocalDate.of(2026, 9, 30))
+                .periodStatus(BillingPeriodStatus.SCHEDULED)
+                .isActive(true)
+                .build());
+
+        when(billingConfigurationRepository.findById(billingConfigId))
+                .thenReturn(Optional.of(billingConfiguration));
+        when(billingFixedPriceRepository.findByBillingConfigurationAndIsActiveTrue(billingConfiguration))
+                .thenReturn(Optional.of(fixedPriceConfig));
+        when(billingScheduleRepository.findByBillingConfigurationAndIsActiveTrueOrderByPeriodNumberAsc(billingConfiguration))
+                .thenReturn(existingSchedules);
+
+        billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
+
+        assertThat(savedOccurrences())
+                .anySatisfy(s -> assertThat(s.getPeriodStartDate()).isEqualTo(LocalDate.of(2026, 8, 1)));
+    }
+
+    /**
+     * The same edit is refused once a period has been billed: generation
+     * resumes after the last processed period, so the periods before it could
+     * never be created and the time the edit adds would never be billed.
+     */
+    @Test
+    void effectiveFromChange_MovedEarlierThanProcessedBilling_ThrowsException() {
         billingConfiguration.setBillingFrequency(monthlyFrequency);
         fixedPriceConfig.setEffectiveFrom(LocalDate.of(2026, 8, 1));
         fixedPriceConfig.setEffectiveTo(LocalDate.of(2026, 12, 31));
@@ -1254,29 +1321,56 @@ class BillingOccurrenceServiceImplTest {
         when(billingScheduleRepository.findByBillingConfigurationAndIsActiveTrueOrderByPeriodNumberAsc(billingConfiguration))
                 .thenReturn(existingSchedules);
 
-        billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
-
-        verify(billingScheduleRepository).saveAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            return !scheduleList.isEmpty();
-        }));
+        assertThatThrownBy(() -> billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId))
+                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
+                .hasMessageContaining("Cannot move Effective From back to 2026-08-01")
+                .hasMessageContaining("already been processed from 2026-09-01");
     }
 
+    /**
+     * The occurrences reconciliation retired. Retirement deactivates a row and
+     * writes it back (retireReplaceableOccurrences); it has not deleted rows
+     * since a regenerated period began reactivating the same row to keep the
+     * occurrence's identity and its automatic billing run's link.
+     */
+    private static List<BillingSchedule> retired(List<BillingSchedule> existingSchedules) {
+        return existingSchedules.stream()
+                .filter(s -> !Boolean.TRUE.equals(s.getIsActive()))
+                .toList();
+    }
+
+    /** Every occurrence handed to saveAll, across all of its invocations. */
+    private List<BillingSchedule> savedOccurrences() {
+        ArgumentCaptor<Iterable<BillingSchedule>> captor = ArgumentCaptor.forClass(Iterable.class);
+        verify(billingScheduleRepository, atLeastOnce()).saveAll(captor.capture());
+        List<BillingSchedule> saved = new ArrayList<>();
+        captor.getAllValues().forEach(batch -> batch.forEach(saved::add));
+        return saved;
+    }
+
+    /**
+     * A due occurrence whose tax has not been calculated is replaceable (see
+     * isReplaceable), so moving Effective From past it re-plans it instead of
+     * refusing the edit. The superseded guard counted it as processed and
+     * refused, contradicting the retirement it had just performed.
+     */
     @Test
-    void effectiveFromChange_WithTaxPending_ThrowsException() {
+    void effectiveFromChange_WithDueButUntaxedPeriod_ReplansInsteadOfThrowing() {
         billingConfiguration.setBillingFrequency(monthlyFrequency);
         fixedPriceConfig.setEffectiveFrom(LocalDate.of(2026, 10, 1));
+        fixedPriceConfig.setEffectiveTo(LocalDate.of(2026, 12, 31));
 
-        List<BillingSchedule> existingSchedules = new ArrayList<>();
-        existingSchedules.add(BillingSchedule.builder()
+        BillingSchedule dueButUntaxed = BillingSchedule.builder()
                 .billingScheduleId(UUID.randomUUID())
                 .periodNumber(1)
                 .periodStartDate(LocalDate.of(2026, 9, 1))
                 .periodEndDate(LocalDate.of(2026, 9, 30))
                 .periodStatus(BillingPeriodStatus.TAX_PENDING)
                 .isActive(true)
-                .build());
+                .build();
+
+        List<BillingSchedule> existingSchedules = new ArrayList<>();
+        existingSchedules.add(dueButUntaxed);
 
         when(billingConfigurationRepository.findById(billingConfigId))
                 .thenReturn(Optional.of(billingConfiguration));
@@ -1285,10 +1379,10 @@ class BillingOccurrenceServiceImplTest {
         when(billingScheduleRepository.findByBillingConfigurationAndIsActiveTrueOrderByPeriodNumberAsc(billingConfiguration))
                 .thenReturn(existingSchedules);
 
-        assertThatThrownBy(() -> billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId))
-                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
-                .hasMessageContaining("Cannot change Effective From")
-                .hasMessageContaining("processed billing occurrences");
+        billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
+
+        assertThat(dueButUntaxed.getIsActive()).isFalse();
+        verify(taxCalculationRepository).deleteByBillingScheduleId(dueButUntaxed.getBillingScheduleId());
     }
 
     @Test
@@ -1319,21 +1413,30 @@ class BillingOccurrenceServiceImplTest {
                 .hasMessageContaining("processed billing occurrences");
     }
 
+    /**
+     * An invoiced occurrence is settled history: moving Effective From past it
+     * is allowed and it is kept untouched, never retired or re-planned. Only
+     * tax work still under way blocks the edit.
+     */
     @Test
-    void effectiveFromChange_WithInvoiced_ThrowsException() {
+    void effectiveFromChange_WithInvoicedBeforeNewStart_KeepsItAndProceeds() {
         billingConfiguration.setBillingFrequency(monthlyFrequency);
         fixedPriceConfig.setEffectiveFrom(LocalDate.of(2026, 10, 1));
+        fixedPriceConfig.setEffectiveTo(LocalDate.of(2026, 12, 31));
 
-        List<BillingSchedule> existingSchedules = new ArrayList<>();
-        existingSchedules.add(BillingSchedule.builder()
+        BillingSchedule invoiced = BillingSchedule.builder()
                 .billingScheduleId(UUID.randomUUID())
                 .periodNumber(1)
                 .periodStartDate(LocalDate.of(2026, 9, 1))
                 .periodEndDate(LocalDate.of(2026, 9, 30))
                 .periodStatus(BillingPeriodStatus.INVOICED)
+                .billingAmount(new BigDecimal("2500"))
                 .isInvoiced(true)
                 .isActive(true)
-                .build());
+                .build();
+
+        List<BillingSchedule> existingSchedules = new ArrayList<>();
+        existingSchedules.add(invoiced);
 
         when(billingConfigurationRepository.findById(billingConfigId))
                 .thenReturn(Optional.of(billingConfiguration));
@@ -1342,10 +1445,10 @@ class BillingOccurrenceServiceImplTest {
         when(billingScheduleRepository.findByBillingConfigurationAndIsActiveTrueOrderByPeriodNumberAsc(billingConfiguration))
                 .thenReturn(existingSchedules);
 
-        assertThatThrownBy(() -> billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId))
-                .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
-                .hasMessageContaining("Cannot change Effective From")
-                .hasMessageContaining("processed billing occurrences");
+        billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
+
+        assertThat(invoiced.getIsActive()).isTrue();
+        assertThat(invoiced.getPeriodStatus()).isEqualTo(BillingPeriodStatus.INVOICED);
     }
 
     // =========================================================
@@ -1394,12 +1497,10 @@ class BillingOccurrenceServiceImplTest {
 
         billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
 
-        verify(billingScheduleRepository).deleteAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            return scheduleList.size() == 1 &&
-                    scheduleList.stream().allMatch(s -> s.getPeriodStatus() == BillingPeriodStatus.SCHEDULED);
-        }));
+        // Only the unbilled period is retired; the taxed one stays active.
+        assertThat(retired(existingSchedules))
+                .singleElement()
+                .satisfies(s -> assertThat(s.getPeriodStatus()).isEqualTo(BillingPeriodStatus.SCHEDULED));
     }
 
     @Test
@@ -1441,12 +1542,10 @@ class BillingOccurrenceServiceImplTest {
 
         billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
 
-        verify(billingScheduleRepository).deleteAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            return scheduleList.size() == 1 &&
-                    scheduleList.stream().allMatch(s -> s.getPeriodStatus() == BillingPeriodStatus.SCHEDULED);
-        }));
+        // Only the unbilled period is retired; the taxed one stays active.
+        assertThat(retired(existingSchedules))
+                .singleElement()
+                .satisfies(s -> assertThat(s.getPeriodStatus()).isEqualTo(BillingPeriodStatus.SCHEDULED));
     }
 
     @Test
@@ -1488,12 +1587,10 @@ class BillingOccurrenceServiceImplTest {
 
         billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
 
-        verify(billingScheduleRepository).deleteAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            return scheduleList.size() == 1 &&
-                    scheduleList.stream().allMatch(s -> s.getPeriodStatus() == BillingPeriodStatus.SCHEDULED);
-        }));
+        // Only the unbilled period is retired; the taxed one stays active.
+        assertThat(retired(existingSchedules))
+                .singleElement()
+                .satisfies(s -> assertThat(s.getPeriodStatus()).isEqualTo(BillingPeriodStatus.SCHEDULED));
     }
 
     // =========================================================
@@ -1588,8 +1685,8 @@ class BillingOccurrenceServiceImplTest {
 
         assertThatThrownBy(() -> billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId))
                 .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
-                .hasMessageContaining("Cannot change billing amount")
-                .hasMessageContaining("TAX_CALCULATED");
+                .hasMessageContaining("Fixed Price contract value cannot be changed")
+                .hasMessageContaining("already been billed");
     }
 
     @Test
@@ -1618,8 +1715,8 @@ class BillingOccurrenceServiceImplTest {
 
         assertThatThrownBy(() -> billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId))
                 .isInstanceOf(GlobalExceptionHandler.ValidationException.class)
-                .hasMessageContaining("Cannot change billing amount")
-                .hasMessageContaining("INVOICED");
+                .hasMessageContaining("Fixed Price contract value cannot be changed")
+                .hasMessageContaining("already been billed");
     }
 
     // =========================================================
@@ -1655,19 +1752,18 @@ class BillingOccurrenceServiceImplTest {
 
         when(billingConfigurationRepository.findById(billingConfigId))
                 .thenReturn(Optional.of(billingConfiguration));
-        when(billingRecurringConfigurationRepository.findByBillingConfigurationAndIsActiveTrue(billingConfiguration))
-                .thenReturn(Optional.of(recurringConfig));
+        when(billingRecurringConfigurationRepository.findAllByBillingConfigurationAndIsActiveTrue(billingConfiguration))
+                .thenReturn(List.of(recurringConfig));
         when(billingScheduleRepository.findByRecurringConfigurationAndIsActiveTrueOrderByPeriodNumberAsc(recurringConfig))
                 .thenReturn(existingSchedules);
 
         billingOccurrenceService.reconcileOccurrencesOnConfigurationUpdate(billingConfigId);
 
-        verify(billingScheduleRepository).deleteAll(argThat(schedules -> {
-            List<BillingSchedule> scheduleList = new ArrayList<>();
-            schedules.forEach(scheduleList::add);
-            return scheduleList.size() == 1 &&
-                    scheduleList.stream().allMatch(s -> s.getPeriodStatus() == BillingPeriodStatus.SCHEDULED);
-        }));
+        // The invoiced period before the new start is settled history and is
+        // kept; only the unbilled one is retired and re-planned.
+        assertThat(retired(existingSchedules))
+                .singleElement()
+                .satisfies(s -> assertThat(s.getPeriodStatus()).isEqualTo(BillingPeriodStatus.SCHEDULED));
     }
 
     @Test
@@ -1676,6 +1772,9 @@ class BillingOccurrenceServiceImplTest {
                 .billingTypeName("Recurring")
                 .build());
         recurringConfig.setContractValue(new BigDecimal("15000"));
+        // One monthly period covers the whole term, so the only thing that
+        // differs from the occurrence on file is the contract value.
+        recurringConfig.setRecurringEndDate(LocalDate.of(2026, 9, 30));
 
         List<BillingSchedule> existingSchedules = new ArrayList<>();
         existingSchedules.add(BillingSchedule.builder()
@@ -1690,8 +1789,8 @@ class BillingOccurrenceServiceImplTest {
 
         when(billingConfigurationRepository.findById(billingConfigId))
                 .thenReturn(Optional.of(billingConfiguration));
-        when(billingRecurringConfigurationRepository.findByBillingConfigurationAndIsActiveTrue(billingConfiguration))
-                .thenReturn(Optional.of(recurringConfig));
+        when(billingRecurringConfigurationRepository.findAllByBillingConfigurationAndIsActiveTrue(billingConfiguration))
+                .thenReturn(List.of(recurringConfig));
         when(billingScheduleRepository.findByRecurringConfigurationAndIsActiveTrueOrderByPeriodNumberAsc(recurringConfig))
                 .thenReturn(existingSchedules);
 
@@ -1708,6 +1807,9 @@ class BillingOccurrenceServiceImplTest {
                 .billingTypeName("Recurring")
                 .build());
         recurringConfig.setContractValue(new BigDecimal("15000"));
+        // One monthly period covers the whole term, so the only thing that
+        // differs from the occurrence on file is the contract value.
+        recurringConfig.setRecurringEndDate(LocalDate.of(2026, 9, 30));
 
         List<BillingSchedule> existingSchedules = new ArrayList<>();
         existingSchedules.add(BillingSchedule.builder()
@@ -1723,8 +1825,8 @@ class BillingOccurrenceServiceImplTest {
 
         when(billingConfigurationRepository.findById(billingConfigId))
                 .thenReturn(Optional.of(billingConfiguration));
-        when(billingRecurringConfigurationRepository.findByBillingConfigurationAndIsActiveTrue(billingConfiguration))
-                .thenReturn(Optional.of(recurringConfig));
+        when(billingRecurringConfigurationRepository.findAllByBillingConfigurationAndIsActiveTrue(billingConfiguration))
+                .thenReturn(List.of(recurringConfig));
         when(billingScheduleRepository.findByRecurringConfigurationAndIsActiveTrueOrderByPeriodNumberAsc(recurringConfig))
                 .thenReturn(existingSchedules);
 

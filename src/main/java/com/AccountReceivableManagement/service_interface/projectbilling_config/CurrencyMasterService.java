@@ -20,4 +20,7 @@ public interface CurrencyMasterService {
     List<CurrencyResponseDto> getActiveCurrencies();
 
     void deleteCurrency(UUID currencyId);
+
+    /** Makes a deactivated currency active again (same record). */
+    CurrencyResponseDto reactivateCurrency(UUID currencyId);
 }

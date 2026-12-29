@@ -17,6 +17,7 @@ import java.util.UUID;
 
 @Repository
 public interface BillingTMRateCardRepository extends JpaRepository<BillingTMRateCard, UUID> {
+
     List<BillingTMRateCard> findByBillingConfigurationAndIsActiveTrueOrderByRoleNameAsc(
             BillingConfiguration billingConfiguration);
 

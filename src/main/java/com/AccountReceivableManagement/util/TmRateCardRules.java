@@ -1,10 +1,13 @@
 package com.AccountReceivableManagement.util;
 
 import com.AccountReceivableManagement.entity.projectbilling_config.BillingTMRateCard;
+import com.AccountReceivableManagement.entity.projectbilling_config.BillingTypeMaster;
 import com.AccountReceivableManagement.global_exception_handler.GlobalExceptionHandler;
 
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -15,6 +18,69 @@ import java.util.UUID;
 public final class TmRateCardRules {
 
     private TmRateCardRules() {
+    }
+
+    /**
+     * Lower-case Time &amp; Material billing type names in use: "Timesheet Based" (the master name the rate
+     * card rules require) and the "Time &amp; Material" spellings InvoiceServiceImpl recognises.
+     *
+     * <p>Canonical: every check of "is this Time &amp; Material?" reads this one set through
+     * {@link #isTimeAndMaterial}. Spelling the name out at each call site is what let a configuration
+     * count as Time &amp; Material for its billing periods and invoices while being refused rate cards,
+     * or carry rate cards that its own read dropped - the kind of split no error reports.
+     */
+    public static final Set<String> TIME_AND_MATERIAL_BILLING_TYPE_NAMES = Set.of(
+            "timesheet based", "time & material", "time and material", "time_material");
+
+    /** Whether a {@code billing_type_master} name is one of the Time &amp; Material spellings. */
+    public static boolean isTimeAndMaterial(String billingTypeName) {
+        return billingTypeName != null
+                && TIME_AND_MATERIAL_BILLING_TYPE_NAMES.contains(
+                        billingTypeName.trim().toLowerCase(Locale.ROOT));
+    }
+
+    /** Convenience over {@link #isTimeAndMaterial(String)} for a billing type that may be null. */
+    public static boolean isTimeAndMaterial(BillingTypeMaster billingType) {
+        return billingType != null && isTimeAndMaterial(billingType.getBillingTypeName());
+    }
+
+    /** Guards against a supersession chain that loops or runs away; a card is replaced a handful of times at most. */
+    public static final int MAX_SUPERSESSION_HOPS = 50;
+
+    /**
+     * The card a rate card id means now. Editing a card is a close-and-replace, so the id a client holds
+     * stops being the live row the moment an edit is saved - a billing setup wizard whose rate card list
+     * predates the edit would otherwise be told its own card does not exist. Following
+     * {@code supersededByRateCardId} to the end of the chain returns the row the id became.
+     *
+     * <p>Returns the last row of the chain whatever its state: a card that was deleted rather than
+     * replaced comes back inactive, for the caller to reject. Empty only when the id exists nowhere.
+     *
+     * @param lookup how to read one card by id (the repository's {@code findById})
+     */
+    public static java.util.Optional<BillingTMRateCard> current(
+            UUID rateCardId,
+            java.util.function.Function<UUID, java.util.Optional<BillingTMRateCard>> lookup) {
+
+        if (rateCardId == null) {
+            return java.util.Optional.empty();
+        }
+        UUID currentId = rateCardId;
+        for (int hop = 0; hop < MAX_SUPERSESSION_HOPS; hop++) {
+            java.util.Optional<BillingTMRateCard> found = lookup.apply(currentId);
+            if (found.isEmpty()) {
+                return found;
+            }
+            BillingTMRateCard card = found.get();
+            UUID successor = card.getSupersededByRateCardId();
+            if (!Boolean.FALSE.equals(card.getIsActive())
+                    || successor == null
+                    || successor.equals(currentId)) {
+                return found;
+            }
+            currentId = successor;
+        }
+        return lookup.apply(currentId);
     }
 
     /** Trimmed role name; blank means "no role" (null), as rate resolution already treats it. */

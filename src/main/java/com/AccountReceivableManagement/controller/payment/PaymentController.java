@@ -44,15 +44,30 @@ public class PaymentController {
     public ResponseEntity<ApiResponse<List<PaymentDtos.PaymentSummary>>> list(
             @RequestParam(required = false) PaymentStatus status,
             @RequestParam(required = false) UUID clientId,
+            @RequestParam(required = false) PaymentDtos.ApplicationState applicationState,
             @RequestParam(defaultValue = "50") int limit) {
-        return ResponseEntity.ok(ApiResponse.success("Payments retrieved.", service.list(status, clientId, limit)));
+        return ResponseEntity.ok(ApiResponse.success("Payments retrieved.",
+                service.list(status, clientId, applicationState, limit)));
     }
 
-    /** A client's posted payments with unapplied (on-account) cash. */
+    /**
+     * Posted payments with unapplied (on-account) cash.
+     * <ul>
+     *   <li>{@code clientId} only (no {@code page}/{@code size}): that client's list, exactly as before.</li>
+     *   <li>Otherwise ({@code clientId} omitted for every client, or paging requested): one page
+     *       ({@code page} default 0, {@code size} default 20, max 200) plus totals per currency.</li>
+     * </ul>
+     */
     @AnyFinanceRole
     @GetMapping("/unapplied")
-    public ResponseEntity<ApiResponse<List<PaymentDtos.PaymentSummary>>> unapplied(@RequestParam UUID clientId) {
-        return ResponseEntity.ok(ApiResponse.success("Unapplied payments retrieved.", service.unapplied(clientId)));
+    public ResponseEntity<ApiResponse<Object>> unapplied(@RequestParam(required = false) UUID clientId,
+                                                         @RequestParam(required = false) Integer page,
+                                                         @RequestParam(required = false) Integer size) {
+        if (clientId != null && page == null && size == null) {
+            return ResponseEntity.ok(ApiResponse.success("Unapplied payments retrieved.", service.unapplied(clientId)));
+        }
+        return ResponseEntity.ok(ApiResponse.success("Unapplied payments retrieved.", service.unappliedPayments(
+                clientId, page != null ? page : 0, size != null ? size : 20)));
     }
 
     /** Sent invoices of a client with an outstanding balance - the possible allocation targets. */

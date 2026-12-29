@@ -44,10 +44,11 @@ Scheduled alert evaluation (`OperationsAlertJob`, off by default) logs `[Operati
 `ar.operations.alerts{condition}`.
 
 ### Access control
-Reports contain client names, invoice numbers and amounts. Access is **denied to everyone** until
-`AR_OPERATIONS_REPORT_AUTHORITIES` lists the JWT authorities allowed (`ROLE_<UMS role>` or a permission,
-comma-separated). Unauthenticated → 401; authenticated without the authority → 403. The UMS role names
-are *to be agreed* together with UAT-D1 (same role model). Other APIs are unaffected.
+Reports contain client names, invoice numbers and amounts. Access is limited to the JWT authorities in
+`AR_OPERATIONS_REPORT_AUTHORITIES` (`ROLE_<UMS role>` or a permission, comma-separated); the default is
+`ROLE_FINANCE_MANAGER` (RBAC endpoint matrix, decision D4). Setting the variable replaces the default; an
+empty value denies everyone. Unauthenticated → 401; authenticated without the authority (e.g. a Finance
+Executive) → 403. Other APIs are unaffected.
 
 ### Summary sections (do not mix them)
 - `automaticBillingRuns` — **execution status**: by status, by billing type × status, by creation date ×
@@ -212,9 +213,11 @@ Record each review in the incident tool: date, problem, cause, impact, decision,
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AR_OPERATIONS_REPORT_AUTHORITIES` | empty (nobody) | Authorities allowed to read `/api/v1/operations/**` |
+| `AR_OPERATIONS_REPORT_AUTHORITIES` | `ROLE_FINANCE_MANAGER` | Authorities allowed to read `/api/v1/operations/**` (empty value = nobody) |
 | `AR_OPERATIONS_OVERDUE_GRACE_DAYS` | `1` (0–365) | Days past billing date before "overdue" |
 | `AR_OPERATIONS_RECONCILIATION_MAX_FINDINGS` | `100` (1–1000) | Findings listed per check |
+| `AR_OPERATIONS_UNAPPLIED_CASH_AGE_DAYS` | `30` (1–3650) | UNAPPLIED_CASH_AGED: days after posting before remaining unapplied cash is reported |
+| `AR_OPERATIONS_REVERSAL_PENDING_THRESHOLD` | `P3D` | REVERSAL_PENDING_TOO_LONG: how long a reversal may await approval before it is reported |
 | `AR_OPERATIONS_ALERTS_ENABLED` | `false` | Scheduled alert evaluation |
 | `AR_OPERATIONS_ALERTS_CRON` | `0 0 * * * *` | Evaluation schedule (validated at startup) |
 | `AR_ALERT_<CONDITION>` | unset | Threshold per condition (§5); unset = not evaluated |

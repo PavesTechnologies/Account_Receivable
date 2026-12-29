@@ -1644,11 +1644,6 @@ class BillingSnapshotServiceImplTest {
                 LocalDate.of(2026, 8, 1), LocalDate.of(2026, 8, 31));
         when(billingSnapshotRepository.findAllByBillingConfigurationIdOrderByBillingPeriodStartDesc(
                 deactivatedConfigurationId)).thenReturn(List.of(september, august));
-        // The by-id lookup has no status filter, so a deactivated configuration still resolves.
-        when(billingConfigurationIntegration.getApprovedBillingConfigurationById(deactivatedConfigurationId))
-                .thenReturn(BillingConfigurationResponseDto.builder()
-                        .billingConfigurationId(deactivatedConfigurationId)
-                        .billingTypeName("Timesheet Based").currencyCode("USD").build());
 
         ApiResponse<List<BillingSnapshotResponseDto>> response =
                 service.getByBillingConfiguration(deactivatedConfigurationId);
@@ -1658,12 +1653,18 @@ class BillingSnapshotServiceImplTest {
                 .containsExactly(september.getId(), august.getId());
         assertThat(response.getData()).allSatisfy(dto -> {
             assertThat(dto.getBillingConfigurationId()).isEqualTo(deactivatedConfigurationId);
-            assertThat(dto.getProjectId()).isEqualTo(PROJECT_ID);
-            assertThat(dto.getBillingTypeName()).isEqualTo("Timesheet Based");
             assertThat(dto.getTimesheets()).hasSize(1);
+            // The list is scoped to one configuration, so its fields are not repeated on every row.
+            assertThat(dto.getProjectId()).isNull();
+            assertThat(dto.getClientId()).isNull();
+            assertThat(dto.getBillingTypeName()).isNull();
+            assertThat(dto.getCurrencyCode()).isNull();
+            assertThat(dto.getPaymentTermName()).isNull();
+            assertThat(dto.getBillingFrequencyName()).isNull();
+            assertThat(dto.getTaxRegionCode()).isNull();
         });
-        // Resolved once for the whole list; read-only.
-        verify(billingConfigurationIntegration, times(1)).getApprovedBillingConfigurationById(deactivatedConfigurationId);
+        // The configuration is not read at all to build the list.
+        verifyNoInteractions(billingConfigurationIntegration);
         verify(billingSnapshotRepository, never()).save(any());
         verify(billingSnapshotRepository, never()).saveAndFlush(any());
         verifyNoInteractions(billingAcquisitionService);
@@ -1701,8 +1702,6 @@ class BillingSnapshotServiceImplTest {
     void getByBillingConfiguration_configurationNoLongerResolvable_stillReturnsSnapshots() {
         when(billingSnapshotRepository.findAllByBillingConfigurationIdOrderByBillingPeriodStartDesc(
                 orphanedConfigurationId)).thenReturn(List.of(existingSnapshot));
-        when(billingConfigurationIntegration.getApprovedBillingConfigurationById(orphanedConfigurationId))
-                .thenThrow(new GlobalExceptionHandler.ResourceNotFoundException("not found"));
 
         ApiResponse<List<BillingSnapshotResponseDto>> response =
                 service.getByBillingConfiguration(orphanedConfigurationId);
@@ -1714,6 +1713,8 @@ class BillingSnapshotServiceImplTest {
             assertThat(dto.getBillingTypeName()).isNull();
         });
         assertThat(existingSnapshot.getBillingConfigurationId()).isEqualTo(orphanedConfigurationId);
+        // The listing never looks the configuration up, so an unresolvable one cannot break it.
+        verifyNoInteractions(billingConfigurationIntegration);
     }
 
     // Current by-period view is unchanged: a replacement configuration does not see the deactivated

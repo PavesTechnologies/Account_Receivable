@@ -86,6 +86,9 @@
 
         private String taxRegionCode;
 
+        /** Project-level SAC, if selected. */
+        private String sacCode;
+
         private Boolean expenseBillingEligible;
 
         private String rejectionReason;

@@ -1,6 +1,7 @@
 package com.AccountReceivableManagement.dto.billing_data_acquisition;
 
 import com.AccountReceivableManagement.entity_enums.billing_data_acquisition.BillingSnapshotStatus;
+import com.AccountReceivableManagement.entity_enums.invoice_generation.InvoiceStatus;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -193,6 +194,113 @@ public class BillingSnapshotResponseDto {
      */
     @Builder.Default
     private List<ExpenseLineItemDto> expenses = new ArrayList<>();
+
+    /**
+     * Incremental acquisition only, and only when no batch could be created: the period's approved
+     * timesheets that another live snapshot already claims, one row per timesheet, shaped like
+     * {@link TimesheetLineItemDto} so the same table can render them - with the claim that explains why
+     * the day is not available. Null (omitted) on every other response, including a created snapshot.
+     */
+    private List<ClaimedTimesheetLineItemDto> claimedTimesheets;
+
+    /**
+     * The same claims rolled up per claiming snapshot, so the UI can say "2 days held by BS-… , invoiced"
+     * without grouping the rows itself. Null wherever {@link #claimedTimesheets} is.
+     */
+    private List<ClaimingSnapshotDto> claimingSnapshots;
+
+    /**
+     * One already-claimed timesheet of the requested period: the work facts, what the claiming snapshot
+     * billed for it, and how far that claim has gone ({@code claimState}).
+     *
+     * <p>{@code claimState} is the difference the UI should show: CLAIMED means a snapshot holds the day
+     * but no invoice exists - cancelling that snapshot releases it; INVOICED means it has been calculated
+     * into an invoice; SENT_TO_CLIENT means that invoice reached the client. {@code releasable} is true
+     * only in the first case.
+     */
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class ClaimedTimesheetLineItemDto {
+        /** Shown as "Employee" column. */
+        private String employee;
+        private Long resourceId;
+        private LocalDate workDate;
+        private BigDecimal hours;
+        /** Rate the claiming snapshot froze for this line; null if that line stored none. */
+        private BigDecimal rate;
+        /** Amount the claiming snapshot billed for this line (hours × rate at acquisition time). */
+        private BigDecimal amount;
+        /** Currency of {@code rate} and {@code amount}, as recorded on the claiming line. */
+        private String currencyCode;
+        /** TMS source reference id - the identity the claim is held against. */
+        private String sourceReferenceId;
+
+        /** Always true here: every row in this list is claimed, never billable. */
+        @Builder.Default
+        private boolean claimed = true;
+
+        private BilledSourceClaimDto.ClaimState claimState;
+
+        /** True while cancelling the claiming snapshot would release this timesheet (no invoice yet). */
+        private boolean releasable;
+
+        private UUID snapshotId;
+        private String snapshotNumber;
+        private BillingSnapshotStatus snapshotStatus;
+        private Integer batchSequence;
+        private LocalDate claimedPeriodStart;
+        private LocalDate claimedPeriodEnd;
+
+        /** Configuration the claiming snapshot was acquired under; not necessarily the one asking. */
+        private UUID billingConfigurationId;
+
+        /**
+         * False when the claiming snapshot belongs to a different billing configuration of the same
+         * project - a case that is otherwise invisible from this configuration, though a timesheet is
+         * claimed once whichever configuration billed it.
+         */
+        private boolean sameBillingConfiguration;
+
+        private UUID invoiceId;
+        private String invoiceNumber;
+        private InvoiceStatus invoiceStatus;
+    }
+
+    /**
+     * One claiming snapshot and how much of the requested period it holds. Same claim facts as the rows
+     * it summarizes; {@code timesheetCount} and {@code hours} count only the requested period's days.
+     */
+    @Getter
+    @Setter
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    public static class ClaimingSnapshotDto {
+        private UUID snapshotId;
+        private String snapshotNumber;
+        private BillingSnapshotStatus snapshotStatus;
+        private Integer batchSequence;
+        private LocalDate claimedPeriodStart;
+        private LocalDate claimedPeriodEnd;
+        private UUID billingConfigurationId;
+        private boolean sameBillingConfiguration;
+
+        /** Timesheets of the requested period this snapshot holds. */
+        private Integer timesheetCount;
+        /** Their hours, and their billed amount where the claiming lines recorded one. */
+        private BigDecimal hours;
+        private BigDecimal amount;
+        private String currencyCode;
+
+        private BilledSourceClaimDto.ClaimState claimState;
+        private boolean releasable;
+        private UUID invoiceId;
+        private String invoiceNumber;
+        private InvoiceStatus invoiceStatus;
+    }
 
     /**
      * One expense row. {@code costBasis} is the billed amount in the snapshot currency (as supplied by XMS,

@@ -85,6 +85,34 @@ public class PaymentReminderController {
                 service.reminders(status, customerId, invoiceId, fromDate, toDate, page, size)));
     }
 
+    // ------------------------------------------------------------------ calendar (read only)
+
+    /**
+     * Reminders scheduled between startDate and endDate (inclusive, at most 366 days), any status, for the calendar.
+     * Actions use the existing endpoints: detail, invoice history, reschedule, cancel, send.
+     */
+    @GetMapping("/calendar")
+    public ResponseEntity<ApiResponse<PagedResponse<ReminderDtos.CalendarItem>>> calendar(
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate,
+            @RequestParam(required = false) UUID customerId, @RequestParam(required = false) UUID invoiceId,
+            @RequestParam(required = false) String status, @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "100") int size,
+            @RequestParam(defaultValue = "scheduledDate,asc") String sort) {
+        return ResponseEntity.ok(ApiResponse.success("Calendar reminders retrieved successfully",
+                service.calendar(startDate, endDate, customerId, invoiceId, status, page, size, sort)));
+    }
+
+    /** Status counts for the same range (and optional customer) as the calendar. */
+    @GetMapping("/calendar/summary")
+    public ResponseEntity<ApiResponse<ReminderDtos.CalendarSummary>> calendarSummary(
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate,
+            @RequestParam(required = false) UUID customerId) {
+        return ResponseEntity.ok(ApiResponse.success("Calendar summary retrieved successfully",
+                service.calendarSummary(startDate, endDate, customerId)));
+    }
+
     @GetMapping("/{reminderId}")
     public ResponseEntity<ApiResponse<ReminderDtos.ReminderView>> detail(@PathVariable UUID reminderId) {
         return ResponseEntity.ok(ApiResponse.success("Reminder retrieved.", service.reminder(reminderId)));

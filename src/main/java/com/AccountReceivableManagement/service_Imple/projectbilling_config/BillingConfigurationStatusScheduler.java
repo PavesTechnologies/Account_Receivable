@@ -1,9 +1,13 @@
 package com.AccountReceivableManagement.service_Imple.projectbilling_config;
 
 import com.AccountReceivableManagement.entity.projectbilling_config.BillingConfiguration;
+import com.AccountReceivableManagement.entity.projectbilling_config.BillingSchedule;
 import com.AccountReceivableManagement.entity_enums.projectbilling_config.ApprovalStatus;
 import com.AccountReceivableManagement.entity_enums.projectbilling_config.BillingConfigurationStatus;
+import com.AccountReceivableManagement.entity_enums.projectbilling_config.BillingPeriodStatus;
 import com.AccountReceivableManagement.repo.projectbilling_config.BillingConfigurationRepository;
+import com.AccountReceivableManagement.repo.projectbilling_config.BillingScheduleRepository;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -23,6 +27,8 @@ import java.util.List;
 public class BillingConfigurationStatusScheduler {
 
     private final BillingConfigurationRepository repository;
+    private final BillingScheduleRepository billingScheduleRepository;
+    private final MeterRegistry registry;
 
 //    @Scheduled(cron = "0 0 0 * * *")
     @Scheduled(cron = "0 * * * * *")
@@ -39,7 +45,9 @@ public class BillingConfigurationStatusScheduler {
         for (BillingConfiguration config : configurations) {
 
             /*
-             * Do not automatically reactivate manually deactivated records.
+             * Do not automatically reactivate manually deactivated records. Skipped rather than recalculated: the
+             * status is already INACTIVE (deactivateBillingConfiguration sets it) and the row must not be written
+             * again on every tick.
              */
             if (Boolean.TRUE.equals(
                     config.getManuallyDeactivated())) {
@@ -47,65 +55,25 @@ public class BillingConfigurationStatusScheduler {
                 continue;
             }
 
-            BillingConfigurationStatus newStatus;
-
             /*
-             * Project duration has ended.
-             *
-             * Project end date is the source of truth for determining
-             * whether the approved billing configuration has expired.
+             * One shared rule with the approval-time calculation
+             * (BillingConfigurationServiceImpl.calculateBillingStatus), so the two cannot drift.
              */
-            if (config.getProject() != null
-                    && config.getProject().getEndDate() != null
-                    && today.isAfter(
-                    config.getProject().getEndDate())) {
+            BillingConfigurationStatus newStatus =
+                    BillingConfigurationStatusRule.statusOn(config, today);
 
-                newStatus =
-                        BillingConfigurationStatus.EXPIRED;
-
-            } else if (config.getEffectiveFrom() == null) {
-
-                newStatus =
-                        BillingConfigurationStatus.INACTIVE;
-
-            } else if (today.isBefore(
-                    config.getEffectiveFrom())) {
-
-                /*
-                 * Billing configuration has not started yet.
-                 */
-                newStatus =
-                        BillingConfigurationStatus.INACTIVE;
-
-            } else if (config.getEffectiveTo() != null
-                    && today.isAfter(
-                    config.getEffectiveTo())) {
-
-                /*
-                 * Billing configuration's own effective period has ended.
-                 */
-                newStatus =
-                        BillingConfigurationStatus.EXPIRED;
-
-            } else {
-
-                /*
-                 * Currently within the valid billing period.
-                 */
-                newStatus =
-                        BillingConfigurationStatus.ACTIVE;
-            }
+            BillingConfigurationStatus previousStatus = config.getBillingStatus();
 
             /*
              * Update only when the status actually changes.
              */
-            if (config.getBillingStatus() != newStatus) {
+            if (previousStatus != newStatus) {
 
                 log.info(
                         "Updating billing configuration {} status from {} to {}. " +
                                 "Project: {}, Project End Date: {}, Today: {}",
                         config.getBillingConfigurationId(),
-                        config.getBillingStatus(),
+                        previousStatus,
                         newStatus,
                         config.getProject() != null
                                 ? config.getProject().getProjectName()
@@ -120,7 +88,56 @@ public class BillingConfigurationStatusScheduler {
                 config.setUpdatedAt(LocalDateTime.now());
 
                 repository.save(config);
+
+                if (newStatus == BillingConfigurationStatus.EXPIRED) {
+                    alertOnStrandedMilestoneOccurrences(config);
+                }
             }
         }
+    }
+
+    /**
+     * Raise an alert when a Milestone Plan configuration expires while occurrences of it are still SCHEDULED.
+     *
+     * <p>Those occurrences are stranded: expiry releases the configuration's milestones to any replacement
+     * ({@code BillingPaymentEntryRepository.CONFIGURATION_HOLDS_ITS_MILESTONES}), and from this moment
+     * {@code BillingOccurrenceTransactionServiceImpl.milestoneHoldReason} refuses to move a SCHEDULED occurrence on to
+     * TAX_PENDING, so this configuration can never bill them. Occurrences already past SCHEDULED are unaffected - they
+     * tax and invoice normally - which is why only SCHEDULED is counted here.
+     *
+     * <p>In the normal flow this never fires: PMS auto-completes a milestone on its planned due date, that date is
+     * validated to fall within the project duration, and the CDC inbox (every 5s) plus
+     * {@code BillingOccurrenceStatusScheduler} (every 60s) move the occurrence out of SCHEDULED the same day. It fires
+     * when that chain does not complete in time - PMS auto-completion disabled or failing for a project, this service
+     * down across the day the project ends, or a milestone due on the project's last day whose completion lands after
+     * midnight. Without it, the revenue simply goes missing with nothing in the logs.
+     *
+     * <p>Alerting only: nothing is changed, and the expiry stands. Follows the {@code OperationsAlertJob} convention -
+     * one WARN line plus a counter, with routing left to the log/metrics platform.
+     */
+    private void alertOnStrandedMilestoneOccurrences(BillingConfiguration config) {
+
+        if (!BillingOccurrenceTransactionServiceImpl.isMilestonePlan(config)) {
+            return;
+        }
+
+        List<BillingSchedule> stranded = billingScheduleRepository
+                .findByBillingConfigurationAndIsActiveTrueOrderByPeriodNumberAsc(config)
+                .stream()
+                .filter(schedule -> schedule.getPeriodStatus() == BillingPeriodStatus.SCHEDULED)
+                .toList();
+
+        if (stranded.isEmpty()) {
+            return;
+        }
+
+        log.warn("[MilestoneExpiryAlert] condition=STRANDED_MILESTONE_OCCURRENCES billingConfigurationId={} "
+                        + "projectEndDate={} occurrences={} periodNumbers={}",
+                config.getBillingConfigurationId(),
+                config.getProject() != null ? config.getProject().getEndDate() : null,
+                stranded.size(),
+                stranded.stream().map(BillingSchedule::getPeriodNumber).toList());
+
+        registry.counter("ar.billing.milestone.stranded_occurrences").increment(stranded.size());
     }
 }

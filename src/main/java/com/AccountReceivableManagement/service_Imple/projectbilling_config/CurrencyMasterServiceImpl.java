@@ -1,5 +1,7 @@
 package com.AccountReceivableManagement.service_Imple.projectbilling_config;
 
+import java.util.Currency;
+import java.util.Locale;
 import com.AccountReceivableManagement.dto.projectbilling_config.CurrencyRequestDto;
 import com.AccountReceivableManagement.dto.projectbilling_config.CurrencyResponseDto;
 import com.AccountReceivableManagement.entity.projectbilling_config.CurrencyMaster;
@@ -22,7 +24,9 @@ public class CurrencyMasterServiceImpl implements CurrencyMasterService {
     @Override
     public CurrencyResponseDto createCurrency(CurrencyRequestDto request) {
 
-        if (currencyRepository.existsByCurrencyCodeIgnoreCase(request.getCurrencyCode())) {
+        String code = isoCurrencyCode(request.getCurrencyCode());
+
+        if (currencyRepository.existsByCurrencyCodeIgnoreCase(code)) {
             throw new GlobalExceptionHandler.DuplicateBillingConfigurationException("Currency code already exists.");
         }
 
@@ -31,7 +35,7 @@ public class CurrencyMasterServiceImpl implements CurrencyMasterService {
         }
 
         CurrencyMaster currency = CurrencyMaster.builder()
-                .currencyCode(request.getCurrencyCode().trim().toUpperCase())
+                .currencyCode(code)
                 .currencyName(request.getCurrencyName().trim())
                 .currencySymbol(request.getCurrencySymbol())
                 .description(request.getDescription())
@@ -51,8 +55,10 @@ public class CurrencyMasterServiceImpl implements CurrencyMasterService {
                 .orElseThrow(() ->
                         new GlobalExceptionHandler.ResourceNotFoundException("Currency not found."));
 
-        if (!currency.getCurrencyCode().equalsIgnoreCase(request.getCurrencyCode())
-                && currencyRepository.existsByCurrencyCodeIgnoreCase(request.getCurrencyCode())) {
+        String code = isoCurrencyCode(request.getCurrencyCode());
+
+        if (!currency.getCurrencyCode().equalsIgnoreCase(code)
+                && currencyRepository.existsByCurrencyCodeIgnoreCase(code)) {
 
             throw new GlobalExceptionHandler.DuplicateBillingConfigurationException("Currency code already exists.");
         }
@@ -63,7 +69,7 @@ public class CurrencyMasterServiceImpl implements CurrencyMasterService {
             throw new GlobalExceptionHandler.DuplicateBillingConfigurationException("Currency name already exists.");
         }
 
-        currency.setCurrencyCode(request.getCurrencyCode().trim().toUpperCase());
+        currency.setCurrencyCode(code);
         currency.setCurrencyName(request.getCurrencyName().trim());
         currency.setCurrencySymbol(request.getCurrencySymbol());
         currency.setDescription(request.getDescription());
@@ -111,6 +117,45 @@ public class CurrencyMasterServiceImpl implements CurrencyMasterService {
         currency.setIsActive(false);
 
         currencyRepository.save(currency);
+    }
+
+    @Override
+    public CurrencyResponseDto reactivateCurrency(UUID currencyId) {
+
+        CurrencyMaster currency = currencyRepository.findById(currencyId)
+                .orElseThrow(() ->
+                        new GlobalExceptionHandler.ResourceNotFoundException("Currency not found."));
+
+        if (Boolean.TRUE.equals(currency.getIsActive())) {
+            throw new GlobalExceptionHandler.ValidationException(
+                    "Currency " + currency.getCurrencyCode() + " is already active.");
+        }
+
+        // the same record becomes active again: same id, code, name and history; nothing is created
+        currency.setIsActive(true);
+
+        return mapToResponse(currencyRepository.save(currency));
+    }
+
+    /**
+     * The code trimmed and upper-cased, accepted only if it is a three-letter ISO 4217 currency code (e.g. USD, INR).
+     * Rejects anything else (e.g. USDD, US, 123) with a 400 naming the value.
+     */
+    static String isoCurrencyCode(String value) {
+        String code = value == null ? "" : value.trim().toUpperCase(Locale.ROOT);
+        boolean valid = code.matches("[A-Z]{3}");
+        if (valid) {
+            try {
+                Currency.getInstance(code);
+            } catch (IllegalArgumentException notIso) {
+                valid = false;
+            }
+        }
+        if (!valid) {
+            throw new GlobalExceptionHandler.ValidationException("Currency code '" + (value == null ? "" : value.trim())
+                    + "' is not a valid three-letter ISO 4217 currency code (for example USD, INR, EUR).");
+        }
+        return code;
     }
 
     private CurrencyResponseDto mapToResponse(CurrencyMaster currency) {

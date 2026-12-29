@@ -255,16 +255,95 @@ public class OperationsReportServiceImpl implements OperationsReportService {
                 row -> receivableFinding(row, text(row[3]), text(row[4]), "invoice grand total vs receivable amount")));
         checks.add(collect(ReconciliationCheck.RECEIVABLE_BALANCE_UNEXPECTED, limit,
                 queries::unexpectedReceivableBalances,
-                row -> receivableFinding(row, "outstanding " + text(row[3]), "outstanding " + text(row[4]),
-                        "status " + text(row[5]) + "; no payment process reduces balances yet")));
+                row -> receivableFinding(row, "outstanding between 0 and " + text(row[3]),
+                        "outstanding " + text(row[4]), "status " + text(row[5]))));
         checks.add(collect(ReconciliationCheck.DUPLICATE_RECEIVABLE, limit, queries::duplicateReceivables,
                 row -> new Finding(RecordType.INVOICE, (UUID) row[0], null, null, "1 receivable",
                         toLong(row[1]) + " receivables", null, null)));
+
+        // Payments and allocations
+        paymentChecks(now, limit, checks);
 
         return new ReconciliationReportDto(now, checks.size(),
                 checks.stream().mapToLong(CheckResult::findingCount).sum(),
                 checks.stream().mapToLong(CheckResult::highOrCriticalCount).sum(),
                 checks);
+    }
+
+    /**
+     * Payment Tracking consistency. The rules are those of PaymentService: a receivable's balance is its invoice
+     * amount minus the ACTIVE allocations of POSTED payments, and its status follows that balance. Legitimate
+     * temporary states are not reported: a payment awaiting approval has no allocations, a pending reversal leaves
+     * the payment POSTED until approved, and unapplied cash or a pending reversal are reported only past their
+     * configured age.
+     */
+    private void paymentChecks(LocalDateTime now, int limit, List<CheckResult> checks) {
+        CheckCollector balance = new CheckCollector(ReconciliationCheck.RECEIVABLE_BALANCE_VS_ALLOCATIONS, limit);
+        CheckCollector status = new CheckCollector(ReconciliationCheck.RECEIVABLE_STATUS_INCONSISTENT, limit);
+        queries.receivableBalancesWithAllocations(row -> {
+            BigDecimal invoiceAmount = (BigDecimal) row[3];
+            BigDecimal stored = (BigDecimal) row[4];
+            BigDecimal allocated = (BigDecimal) row[6];
+            if (invoiceAmount == null || stored == null) {
+                return;
+            }
+            BigDecimal expected = invoiceAmount.subtract(allocated);
+            if (stored.compareTo(expected) != 0) {
+                balance.add(receivableFinding(row, "outstanding " + expected.toPlainString(),
+                        "outstanding " + stored.toPlainString(),
+                        "invoice " + invoiceAmount.toPlainString() + " - posted allocations " + allocated.toPlainString()));
+            }
+            // Status follows the stored balance; impossible balances are RECEIVABLE_BALANCE_UNEXPECTED instead.
+            if (stored.signum() >= 0 && stored.compareTo(invoiceAmount) <= 0) {
+                String want = stored.compareTo(invoiceAmount) == 0 ? "OUTSTANDING"
+                        : stored.signum() == 0 ? "SETTLED" : "PARTIALLY_PAID";
+                if (!want.equals(name(row[5]))) {
+                    status.add(receivableFinding(row, "status " + want, "status " + text(row[5]),
+                            "outstanding " + stored.toPlainString() + " of " + invoiceAmount.toPlainString()));
+                }
+            }
+        });
+        checks.add(balance.result());
+        checks.add(status.result());
+
+        checks.add(collect(ReconciliationCheck.PAYMENT_OVER_ALLOCATED, limit, queries::overAllocatedPayments,
+                row -> new Finding(RecordType.PAYMENT, (UUID) row[0], text(row[1]), null,
+                        "allocations at most " + text(row[2]), "allocations " + text(row[3]), null,
+                        "currency " + text(row[4]))));
+        checks.add(collect(ReconciliationCheck.ALLOCATION_ON_UNPOSTED_PAYMENT, limit,
+                queries::activeAllocationsOfUnpostedPayments,
+                row -> new Finding(RecordType.PAYMENT, (UUID) row[0], text(row[1]), (UUID) row[2], "payment POSTED",
+                        "payment " + text(row[4]), null,
+                        "allocation " + row[6] + " of " + text(row[5]) + " to invoice " + text(row[3]))));
+        checks.add(collect(ReconciliationCheck.ALLOCATION_CURRENCY_MISMATCH, limit,
+                queries::allocationCurrencyMismatches,
+                row -> new Finding(RecordType.PAYMENT, (UUID) row[0], text(row[1]), (UUID) row[2],
+                        "payment currency " + text(row[4]) + " on receivable and invoice",
+                        "receivable " + text(row[5]) + ", invoice " + text(row[6]), null,
+                        "allocation " + row[7] + " to invoice " + text(row[3]))));
+
+        int ageDays = properties.getReconciliation().getUnappliedCashAgeDays();
+        LocalDateTime unappliedCutoff = now.minusDays(ageDays);
+        CheckCollector aged = new CheckCollector(ReconciliationCheck.UNAPPLIED_CASH_AGED, limit);
+        queries.postedPaymentsBefore(unappliedCutoff, row -> {
+            BigDecimal unapplied = ((BigDecimal) row[3]).subtract((BigDecimal) row[7]);
+            if (unapplied.signum() > 0) {
+                LocalDate since = row[5] != null ? ((LocalDateTime) row[5]).toLocalDate() : (LocalDate) row[6];
+                aged.add(new Finding(RecordType.PAYMENT, (UUID) row[0], text(row[1]), null,
+                        "unapplied cash applied within " + ageDays + " days of posting",
+                        unapplied.toPlainString() + " " + text(row[4]) + " unapplied since " + since, null,
+                        "client " + text(row[2]) + "; payment " + text(row[3])));
+            }
+        });
+        checks.add(aged.result());
+
+        java.time.Duration pendingLimit = properties.getReconciliation().getReversalPendingThreshold();
+        checks.add(collect(ReconciliationCheck.REVERSAL_PENDING_TOO_LONG, limit,
+                sink -> queries.reversalsPendingSince(now.minus(pendingLimit), sink),
+                row -> new Finding(RecordType.PAYMENT, (UUID) row[0], text(row[1]), (UUID) row[2],
+                        "decision within " + pendingLimit, "pending since " + text(row[3]), null,
+                        "requested by " + text(row[4]) + "; payment " + text(row[5]) + " " + text(row[6])
+                                + "; related id = reversal")));
     }
 
     // ================================================================ alerts

@@ -386,6 +386,28 @@ public class PaymentPromiseService {
         return page(rows, page, size);
     }
 
+    /**
+     * The OPEN commitment of each of these invoices, with its derived status - the same rows {@link #list} returns,
+     * read in bulk (three queries whatever the number of invoices). Invoices without one are absent. Read only.
+     */
+    @Transactional(readOnly = true)
+    public Map<UUID, CollectionsDtos.PromiseRow> openCommitments(Collection<UUID> invoiceIds) {
+        if (invoiceIds == null || invoiceIds.isEmpty()) {
+            return Map.of();
+        }
+        List<PaymentPromise> promises = promiseRepository.findByActiveKeyIn(invoiceIds.stream().distinct().toList());
+        Map<UUID, List<PaymentPromiseInstallment>> installments = installmentsOf(promises);
+        Map<UUID, List<Posted>> posted = posted(promises.stream().map(PaymentPromise::getReceivableId).toList());
+        Map<UUID, CollectionsDtos.PromiseRow> rows = new HashMap<>();
+        for (PaymentPromise p : promises) {
+            if (p.getState() == PromiseState.OPEN) {
+                rows.put(p.getInvoiceId(), row(p, evaluate(p, installments.getOrDefault(p.getPaymentPromiseId(),
+                        List.of()), posted.getOrDefault(p.getReceivableId(), List.of()))));
+            }
+        }
+        return rows;
+    }
+
     @Transactional(readOnly = true)
     public CollectionsDtos.PromiseSummary summary(UUID customerId, Long assignedTo) {
         List<PaymentPromise> promises = promiseRepository.search(customerId, null, assignedTo, null);
@@ -481,7 +503,8 @@ public class PaymentPromiseService {
     /** Posted allocations already on the invoice - recorded at creation for information ({@code baselineAllocated}). */
     private BigDecimal currentAllocated(UUID receivableId) {
         BigDecimal sum = allocationRepository.sumPostedByReceivable(receivableId);
-        return sum != null ? sum : BigDecimal.ZERO;
+        BigDecimal tds = allocationRepository.sumActiveTdsByReceivable(receivableId);
+        return (sum != null ? sum : BigDecimal.ZERO).add(tds != null ? tds : BigDecimal.ZERO);
     }
 
     private Map<UUID, List<Posted>> posted(Collection<UUID> receivableIds) {
@@ -493,6 +516,14 @@ public class PaymentPromiseService {
         for (Object[] row : allocationRepository.findPostedByReceivables(ids)) {
             result.computeIfAbsent((UUID) row[0], k -> new ArrayList<>()).add(new Posted((UUID) row[4],
                     (BigDecimal) row[1], (LocalDateTime) row[2], (LocalDate) row[3]));
+        }
+        // Customer TDS deducted from the promised amount settles it as cash does (received on the deduction date).
+        List<Object[]> tds = allocationRepository.findActiveTdsByReceivables(ids);
+        if (tds != null) {
+            for (Object[] row : tds) {
+                result.computeIfAbsent((UUID) row[0], k -> new ArrayList<>()).add(new Posted((UUID) row[4],
+                        (BigDecimal) row[1], (LocalDateTime) row[2], (LocalDate) row[3]));
+            }
         }
         return result;
     }

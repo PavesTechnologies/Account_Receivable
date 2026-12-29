@@ -41,6 +41,12 @@ public final class ReminderEnums {
     /** Why an invoice is not eligible for a reminder now. */
     public enum IneligibleReason {
         INVOICE_NOT_SENT, NO_DUE_DATE, FULLY_PAID, COMMITMENT_ACTIVE, MAX_REMINDERS_REACHED, TOO_SOON,
-        NO_RECIPIENT
+        NO_RECIPIENT,
+        /**
+         * Everything still owed is covered by customer TDS claims with supporting evidence awaiting Finance acceptance:
+         * no ordinary payment reminder for the claimed amount while Finance reviews it. Ends when the claim is accepted
+         * (it then settles the invoice) or rejected (the amount is owed again).
+         */
+        TDS_CLAIM_UNDER_REVIEW
     }
 }

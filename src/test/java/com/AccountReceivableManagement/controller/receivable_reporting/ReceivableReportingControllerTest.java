@@ -38,4 +38,26 @@ class ReceivableReportingControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.message").value("Invalid customerId: expected a UUID."));
     }
+
+    @Test
+    void collectionPerformance_takesFromToCustomerAndCurrency_andRejectsAMalformedDate() throws Exception {
+        ReceivableReportingService service = mock(ReceivableReportingService.class);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(new ReceivableAgingController(service))
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
+        java.util.UUID customer = java.util.UUID.randomUUID();
+
+        mvc.perform(get("/api/v1/receivables/collections/performance").param("from", "2026-12-01")
+                        .param("to", "2026-12-31").param("customerId", customer.toString()).param("currency", "INR"))
+                .andExpect(status().isOk());
+        org.mockito.Mockito.verify(service).collectionPerformance(java.time.LocalDate.of(2026, 12, 1),
+                java.time.LocalDate.of(2026, 12, 31), customer, "INR");
+
+        mvc.perform(get("/api/v1/receivables/collections/performance"))
+                .andExpect(status().isOk());
+        org.mockito.Mockito.verify(service).collectionPerformance(null, null, null, null);
+
+        mvc.perform(get("/api/v1/receivables/collections/performance").param("from", "01/12/2026"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Invalid from: expected a LocalDate (expected yyyy-MM-dd)."));
+    }
 }

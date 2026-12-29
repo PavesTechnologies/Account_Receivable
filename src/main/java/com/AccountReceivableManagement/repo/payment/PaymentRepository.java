@@ -31,4 +31,17 @@ public interface PaymentRepository extends JpaRepository<Payment, UUID> {
     List<Payment> search(@Param("status") PaymentStatus status, @Param("clientId") UUID clientId, Pageable page);
 
     List<Payment> findByClientIdAndStatusOrderByPaymentDateAsc(UUID clientId, PaymentStatus status);
+
+    /**
+     * POSTED payments (of one client, or of all when {@code clientId} is null) with the sum of their ACTIVE
+     * allocations - the rule of the payment summary's unapplied amount, in one grouped query.
+     * Rows: [paymentId, upper(currencyCode), amount, activeAllocated, paymentDate, createdAt].
+     */
+    @Query("SELECT p.paymentId, upper(p.currencyCode), p.amount, COALESCE(SUM(a.amount), 0), p.paymentDate, p.createdAt "
+            + "FROM Payment p LEFT JOIN PaymentAllocation a ON a.paymentId = p.paymentId "
+            + "AND a.status = com.AccountReceivableManagement.entity_enums.payment.PaymentAllocationStatus.ACTIVE "
+            + "WHERE p.status = com.AccountReceivableManagement.entity_enums.payment.PaymentStatus.POSTED "
+            + "AND (:clientId IS NULL OR p.clientId = :clientId) "
+            + "GROUP BY p.paymentId, p.currencyCode, p.amount, p.paymentDate, p.createdAt")
+    List<Object[]> postedWithActiveAllocations(@Param("clientId") UUID clientId);
 }
