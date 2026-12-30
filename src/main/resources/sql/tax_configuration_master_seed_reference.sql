@@ -152,6 +152,22 @@ INSERT INTO tax_region_master
     (tax_region_id, tax_region_code, tax_region_name, tax_regime, currency_code, description, is_active, created_at, updated_at)
 SELECT
     UUID(),
+    'IN',
+    'India',
+    'GST',
+    'INR',
+    'India (country-level tax region)',
+    1,
+    NOW(),
+    NOW()
+WHERE NOT EXISTS (
+    SELECT 1 FROM tax_region_master WHERE tax_region_code = 'IN'
+);
+
+INSERT INTO tax_region_master
+    (tax_region_id, tax_region_code, tax_region_name, tax_regime, currency_code, description, is_active, created_at, updated_at)
+SELECT
+    UUID(),
     'GB',
     'United Kingdom',
     'VAT',
